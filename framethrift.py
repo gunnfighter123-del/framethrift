@@ -49,9 +49,20 @@ def load_native():
 NATIVE = load_native()
 
 
+VIEW = [1., 1.]      # exposure gain, and the brightest value the view transform still tells apart
+
+
 def tone(c):
-    """Perceptual-ish space in which errors are measured."""
-    return np.sqrt(np.clip(c[..., :3], 0, 1))
+    """Perceptual-ish space in which errors are measured: a square root that turns into a logarithm above white."""
+    x = np.clip(c[..., :3] * VIEW[0], 0, VIEW[1])
+    return np.where(x > 1, 1 + .5 * np.log(np.maximum(x, 1)), np.sqrt(x)).astype(np.float32)
+
+
+def distance(M):
+    """Row that gives the distance to the camera, times a homogeneous point."""
+    if np.abs(M[3, :3]).max() > 1e-9:
+        return M[3]
+    return (M[2] + np.array([0, 0, 0, 1], M.dtype)) / np.linalg.norm(M[2, :3])       # orthographic: from the near plane
 
 
 def box_blur(x, r):
@@ -191,6 +202,18 @@ class Renderer:
         self.H = r.resolution_y * r.resolution_percentage // 100
         r.resolution_x, r.resolution_y, r.resolution_percentage = self.W, self.H, 100
         # the viewport depsgraph is what Python can read: make it agree with the render
+        for c in bpy.data.collections:
+            c.hide_viewport = c.hide_render
+        todo = [bpy.context.view_layer.layer_collection]
+        while todo:
+            c = todo.pop()
+            c.hide_viewport = False
+            todo += c.children
+        for ob in scene.objects:
+            if not ob.hide_render:
+                ob.hide_viewport = False
+                if ob.name in bpy.context.view_layer.objects:
+                    ob.hide_set(False)
         for ob in bpy.data.objects:
             for m in ob.modifiers:
                 m.show_viewport = m.show_render
@@ -232,6 +255,8 @@ class Renderer:
         t, self.now = time.time(), f
         self.hook(f) if self.hook else self.S.frame_set(f)
         bpy.context.view_layer.update()
+        v = self.S.view_settings
+        VIEW[:] = 2. ** v.exposure, 1. if v.view_transform in ("Standard", "Raw") else 16.
         self.seeking += time.time() - t
 
     def camera(self):
@@ -367,7 +392,8 @@ class Frame:
         self.obj[self.hit] = self.geo.owner()[i]
         p = np.einsum("nk,nkc->nc", self.bary, self.geo.tri[i])
         self.w = np.full(self.id.shape, np.inf, np.float32)
-        self.w[self.hit] = p @ self.M[3, :3] + self.M[3, 3]
+        row = distance(self.M)
+        self.w[self.hit] = p @ row[:3] + row[3]
         self.keys = list(self.geo.table)
         self.img = self.look = None      # look: the image with the doubt of the audit as an extra channel
 
@@ -383,7 +409,8 @@ def pull(T, K):
     h = X @ K.M[:3, :3].T + K.M[:3, 3]
     hw = X @ K.M[3, :3] + K.M[3, 3]
     safe = np.where(np.abs(hw) < 1e-6, 1e-6, hw)
-    x[T.hit], y[T.hit], w[T.hit] = h[:, 0] / safe, h[:, 1] / safe, hw
+    row = distance(K.M)
+    x[T.hit], y[T.hit], w[T.hit] = h[:, 0] / safe, h[:, 1] / safe, X @ row[:3] + row[3]
     if not T.hit.all():                                  # background is infinitely far: only rotation matters
         yy, xx = np.nonzero(~T.hit)
         ndc = np.stack([(xx + .5) / W * 2 - 1, 1 - (yy + .5) / H * 2], 1)
@@ -519,6 +546,31 @@ class Plain:
     """A finished frame that nothing else depends on."""
 
 
+def compositor(S):
+    if hasattr(S, "compositor_effects"):                 # Blender 5.3
+        return any(e.node_group and getattr(e, "enable_for_render", True) for e in S.compositor_effects)
+    if hasattr(S, "compositing_node_group"):             # Blender 5.0
+        return S.compositing_node_group
+    return S.use_nodes and S.node_tree
+
+
+def unbaked(S):
+    """Objects with a simulation that only gives the right result when it is played from the start."""
+    out = []
+    if S.rigidbody_world and S.rigidbody_world.enabled and not S.rigidbody_world.point_cache.is_baked:
+        out.append("rigid bodies")
+    for ob in S.objects:
+        if ob.hide_render:
+            continue
+        for m in ob.modifiers:
+            if m.type in ("CLOTH", "SOFT_BODY") and m.show_render and not m.point_cache.is_baked:
+                out.append(ob.name)
+        for p in ob.particle_systems:
+            if (p.settings.type != "HAIR" or p.use_hair_dynamics) and p.settings.physics_type != "NO" and not p.point_cache.is_baked:
+                out.append(ob.name)
+    return out
+
+
 class Job:
     def __init__(self, args, seek=None):
         S = bpy.context.scene
@@ -528,9 +580,17 @@ class Job:
             sys.exit("framethrift: motion blur is not supported. Turn it off, or add it afterwards.")
         if S.render.use_border:
             print("framethrift: the render region is ignored, whole frames are rendered")
-        nodes = getattr(S, "compositing_node_group", None) or (bpy.app.version < (5, 0) and S.use_nodes and S.node_tree)
-        if S.render.use_compositing and nodes:
+        if S.render.use_compositing and compositor(S):
             sys.exit("framethrift: compositor nodes are not supported. Turn off Compositing in the output settings.")
+        if S.render.use_sequencer and S.sequence_editor and len(getattr(S.sequence_editor, "strips", None) or getattr(S.sequence_editor, "sequences", ())):
+            sys.exit("framethrift: the video sequencer is not supported. Turn off Sequencer in the output settings.")
+        if S.render.use_multiview:
+            sys.exit("framethrift: stereoscopy is not supported")
+        if S.render.use_stamp:
+            sys.exit("framethrift: burning metadata into the image is not supported")
+        loose = unbaked(S)
+        if loose:
+            sys.exit("framethrift: bake the simulation first, frames are not rendered in order: " + ", ".join(loose[:5]))
         if S.camera is None:
             sys.exit("framethrift: the scene has no camera")
         if S.camera.type != "CAMERA" or S.camera.data.type not in ("PERSP", "ORTHO"):

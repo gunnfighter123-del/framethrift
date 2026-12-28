@@ -61,6 +61,29 @@ class Core(unittest.TestCase):
         x, y, z = b @ p
         np.testing.assert_allclose([x / -z, y / -z], [(2.5 / 64) * 2 - 1, 1 - (63.5 / 64) * 2], atol=1e-3)
 
+    def test_orthographic_nearest_wins(self):
+        if not ft.NATIVE:
+            self.skipTest("no compiled library for this system")
+        M = np.diag([1, 1, -2 / 99.9, 1]).astype(np.float32)
+        M[2, 3] = -100.1 / 99.9
+        near, far = ([[-1, -1, z], [1, -1, z], [0, 1, z]] for z in (-2, -9))
+        for order, want in (((near, far), 0), ((far, near), 1)):
+            i, u, v = ft.raster(np.array(order, np.float32), M, 32, 32)
+            self.assertEqual(i[20, 16], want)
+        d = ft.distance(M)
+        self.assertAlmostEqual(float(np.array([0, 0, -9, 1]) @ d), 8.9, places=4)
+
+    def test_tone_follows_the_exposure(self):
+        old = ft.VIEW[:]
+        try:
+            dark = np.full((1, 1, 3), .001, np.float32)
+            ft.VIEW[:] = 64., 16.
+            self.assertAlmostEqual(float(ft.tone(dark).max()), .064 ** .5, places=5)
+            ft.VIEW[:] = 1., 16.
+            self.assertGreater(float((ft.tone(dark * 4000) - ft.tone(dark * 2000)).max()), .3)
+        finally:
+            ft.VIEW[:] = old
+
     def test_blur_keeps_constant(self):
         np.testing.assert_allclose(ft.box_blur(np.full((9, 11, 3), .3, np.float32), 2), .3, atol=1e-6)
 

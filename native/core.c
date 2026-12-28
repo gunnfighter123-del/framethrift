@@ -9,7 +9,7 @@
 #define API
 #endif
 typedef struct { float c[4], b[3]; } V;
-static void one(const V *p, int64_t id, int W, int H, float *z, int64_t *ib, float *ub, float *vb) {
+static void one(const V *p, int64_t id, int flat, int W, int H, float *z, int64_t *ib, float *ub, float *vb) {
     float iw[3], sx[3], sy[3];
     for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5f + .5f) * W - .5f; sy[k] = (.5f - p[k].c[1] * iw[k] * .5f) * H - .5f; }
     float mx = fminf(sx[0], fminf(sx[1], sx[2])), Mx = fmaxf(sx[0], fmaxf(sx[1], sx[2])), my = fminf(sy[0], fminf(sy[1], sy[2])), My = fmaxf(sy[0], fmaxf(sy[1], sy[2]));
@@ -21,11 +21,13 @@ static void one(const V *p, int64_t id, int W, int H, float *z, int64_t *ib, flo
         float l1 = ((x - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (y - sy[0])) * r, l2 = ((sx[1] - sx[0]) * (y - sy[0]) - (x - sx[0]) * (sy[1] - sy[0])) * r, l0 = 1 - l1 - l2;
         if (l0 < -1e-5f || l1 < -1e-5f || l2 < -1e-5f) continue;
         l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; float d = 1 / (l0 + l1 + l2); int64_t i = (int64_t)y * W + x;
-        if (d < z[i]) { z[i] = d; ib[i] = id; ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
+        float far = flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d;     // without perspective w says nothing about distance
+        if (far < z[i]) { z[i] = far; ib[i] = id; ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
     }
 }
 API void raster(const float *tri, int64_t n, const float *M, int W, int H, int64_t *ib, float *ub, float *vb) {
     float *z = malloc(sizeof(float) * W * H);
+    int flat = M[12] == 0 && M[13] == 0 && M[14] == 0;
     for (int64_t i = 0; i < (int64_t)W * H; i++) { z[i] = INFINITY; ib[i] = -1; ub[i] = vb[i] = 0; }
     for (int64_t t = 0; t < n; t++) {
         V p[3]; int l = 1, R = 1, u = 1, o = 1, f = 1, in = 0; float d[3];
@@ -36,13 +38,13 @@ API void raster(const float *tri, int64_t n, const float *M, int W, int H, int64
             l &= c[0] < -c[3]; R &= c[0] > c[3]; u &= c[1] < -c[3]; o &= c[1] > c[3]; f &= c[2] > c[3]; d[k] = c[2] + c[3]; in += d[k] > 0;
         }
         if (l | R | u | o | f || !in) continue;
-        if (in == 3) { one(p, t, W, H, z, ib, ub, vb); continue; }
+        if (in == 3) { one(p, t, flat, W, H, z, ib, ub, vb); continue; }
         V g[4]; int m = 0;
         for (int k = 0; k < 3; k++) {
             int j = (k + 1) % 3; if (d[k] > 0) g[m++] = p[k];
             if ((d[k] > 0) != (d[j] > 0)) { float s = d[k] / (d[k] - d[j]); for (int e = 0; e < 4; e++) g[m].c[e] = p[k].c[e] + s * (p[j].c[e] - p[k].c[e]); for (int e = 0; e < 3; e++) g[m].b[e] = p[k].b[e] + s * (p[j].b[e] - p[k].b[e]); m++; }
         }
-        for (int k = 1; k + 1 < m; k++) { V h[3] = {g[0], g[k], g[k + 1]}; one(h, t, W, H, z, ib, ub, vb); }
+        for (int k = 1; k + 1 < m; k++) { V h[3] = {g[0], g[k], g[k + 1]}; one(h, t, flat, W, H, z, ib, ub, vb); }
     }
     free(z);
 }
