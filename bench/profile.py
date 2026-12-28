@@ -43,6 +43,15 @@ n = c.samples; c.samples = 1; line("  1 sample", R.full); c.samples = n
 d = c.use_denoising; c.use_denoising = False; line("  no denoising", R.full); c.samples = 1; line("  1 sample, no denoising", R.full); c.samples, c.use_denoising = n, d
 line("quarter size, repeated", lambda: R.small(4)); line("quarter size, right after a full one", lambda: R.small(4), R.full); line("full size, right after a quarter one", R.full, lambda: R.small(4))
 line("mask, everything closed", lambda: R.masked(closed)); line("mask, 1 cell of 16 open", lambda: R.masked(some)); line("mask closed, after moving", lambda: R.masked(closed), step)
+n = c.samples; c.samples = 1; line("  closed, 1 sample", lambda: R.masked(closed)); c.samples = n
+d = c.use_denoising; c.use_denoising = False; line("  closed, no denoising", lambda: R.masked(closed)); c.use_denoising = d
+print("PROFILE adaptive sampling as the file has it:", c.use_adaptive_sampling, round(c.adaptive_threshold, 6), c.adaptive_min_samples, flush=True)
+q = c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples
+for on, th, lo in ((False, .01, 0), (True, 1e-5, 1), (True, q[1], 1)):
+    c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = on, th, lo
+    line(f"  closed, adaptive {on} {th:g} from {lo}", lambda: R.masked(closed))
+c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = q
+one = closed.copy(); one[0, 0] = True; line("  1 cell open in a corner, so 8x8 pixels rendered", lambda: R.masked(one))
 line("full after a mask", R.full, lambda: R.masked(closed))
 line("write PNG", lambda: R.save(img, out)); line("read geometry", ft.Geometry)
 A, B = ft.Frame(R, a.first), ft.Frame(R, a.first + 4); R.seek(a.first); A.img = R.full(); R.seek(a.first + 4); B.img = R.full()
