@@ -73,6 +73,43 @@ class Core(unittest.TestCase):
         d = ft.distance(M)
         self.assertAlmostEqual(float(np.array([0, 0, -9, 1]) @ d), 8.9, places=4)
 
+    def test_compiled_pull_equals_numpy(self):
+        """A floor in front of an open sky, seen from two places; one triangle is missing in the key frame."""
+        if not ft.NATIVE:
+            self.skipTest("no compiled library for this system")
+        W, H, n, f = 96, 64, .1, 100.
+
+        def view(x, turn, tri, table, ortho=False):
+            c, q = np.cos(turn), np.sin(turn)
+            V = np.array([[c, 0, -q, 0], [0, 1, 0, 0], [q, 0, c, 0], [0, 0, 0, 1]]) @ np.array([[1, 0, 0, -x], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1.]])
+            P = np.array([[1, 0, 0, 0], [0, 1.5, 0, 0], [0, 0, -(f + n) / (f - n), -2 * f * n / (f - n)], [0, 0, -1, 0]])
+            if ortho:
+                P = np.array([[.3, 0, 0, 0], [0, .45, 0, 0], [0, 0, -2 / (f - n), -(f + n) / (f - n)], [0, 0, 0, 1.]])
+            F = object.__new__(ft.Frame)
+            F.M, F.geo = (P @ V).astype(np.float32), object.__new__(ft.Geometry)
+            F.geo.tri, F.geo.table = np.array(tri, np.float32), table
+            F.id, F.u, F.v = ft.raster(F.geo.tri, F.M, W, H)
+            F.locate()
+            F.img, F.look = np.random.default_rng(4).random((H, W, 4), np.float32), None
+            return F
+        floor = [[[-9, -1, 5], [9, -1, 5], [9, -1, -30]], [[-9, -1, 5], [9, -1, -30], [-9, -1, -30]]]
+        box, gone = [[[-1, -1, -4], [1, -1, -4], [0, 1, -4]]], [[[1, -1, -3], [2, -1, -3], [2, 0, -3]]]
+        for ortho in (False, True):
+            T = view(0, 0, box + floor + gone, dict(box=(0, 1), floor=(1, 2), gone=(3, 1)), ortho)
+            K = view(.4, .1, floor + box, dict(floor=(0, 2), box=(2, 1)), ortho)
+            self.assertTrue((~T.hit).any())
+            a, oa = ft.pull(T, K)
+            lib, ft.NATIVE = ft.NATIVE, None
+            try:
+                b, ob = ft.pull(T, K)
+            finally:
+                ft.NATIVE = lib
+            self.assertGreater((oa == ob).mean(), .999)
+            self.assertGreater(oa[T.hit].mean(), .2)
+            self.assertGreater(oa[~T.hit].mean(), .2, 'background, ortho %s' % ortho)
+            self.assertFalse(oa[T.obj == 2].any())
+            self.assertLess((np.abs(a - b)[oa & ob] > 1e-3).mean(), .005)       # single against double precision
+
     def test_tone_follows_the_exposure(self):
         old = ft.VIEW[:]
         try:

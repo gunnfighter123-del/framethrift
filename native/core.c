@@ -101,3 +101,46 @@ API void blur(const float *in, int W, int H, int C, int r, float *out) {
     }
     free(s); free(t);
 }
+
+// Where was the surface point behind each pixel in a key frame, and did the key frame see it? Rows y0..y1.
+// id, u, v, obj: visibility buffer of the frame; shift, want: per object, triangle offset and object number in the key frame
+// (want -2: not there). ray: 3x4, direction of the background for a homogeneous screen point.
+API void pull(const int64_t *id, const float *u, const float *v, const int32_t *obj, const int64_t *shift, const int32_t *want,
+              const float *tri, const double *M, const double *row, const double *ray, const int32_t *kobj, const float *kw,
+              const float *img, int W, int H, int C, int y0, int y1, float *out, uint8_t *ok) {
+    for (int Y = y0; Y < y1; Y++) for (int X = 0; X < W; X++) {
+        int64_t i = (int64_t)Y * W + X, t = id[i];
+        int hit = t >= 0, w = hit ? want[obj[i]] : -1;
+        double x = 0, y = 0, d = 0, h;
+        ok[i] = 0;
+        if (w == -2) { for (int c = 0; c < C; c++) out[i * C + c] = img[i * C + c]; continue; }
+        if (hit) {
+            const float *q = tri + (t + shift[obj[i]]) * 9;
+            double a = u[i], b = v[i], e = 1 - a - b, p[3];
+            for (int c = 0; c < 3; c++) p[c] = a * q[c] + b * q[3 + c] + e * q[6 + c];
+            x = M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[3]; y = M[4] * p[0] + M[5] * p[1] + M[6] * p[2] + M[7];
+            h = M[12] * p[0] + M[13] * p[1] + M[14] * p[2] + M[15]; d = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
+        } else {
+            double sx = (X + .5) / W * 2 - 1, sy = 1 - (Y + .5) / H * 2, p[3];
+            for (int c = 0; c < 3; c++) p[c] = ray[c * 4] * sx + ray[c * 4 + 1] * sy + ray[c * 4 + 2];
+            x = M[0] * p[0] + M[1] * p[1] + M[2] * p[2]; y = M[4] * p[0] + M[5] * p[1] + M[6] * p[2];
+            h = d = M[12] * p[0] + M[13] * p[1] + M[14] * p[2];
+            if (M[12] == 0 && M[13] == 0 && M[14] == 0) { x = sx; y = sy; h = d = 1; }      // without perspective the sky is one colour
+        }
+        if (fabs(h) < 1e-9) h = 1e-9;
+        x = (x / h * .5 + .5) * W - .5; y = (.5 - y / h * .5) * H - .5;
+        int in = h > 0 && x > -.5 && x < W - .5 && y > -.5 && y < H - .5;
+        float px = (float)(x > -1 ? x < W ? x : W : -1), py = (float)(y > -1 ? y < H ? y : H : -1);
+        if (in) {
+            int a = (int)floorf(px), b = (int)floorf(py), near = 0;
+            for (int k = 0; k < 4 && !near; k++) {                  // any of the four will do: silhouettes are one pixel wide
+                int xx = a + (k & 1), yy = b + (k >> 1);
+                xx = xx < 0 ? 0 : xx >= W ? W - 1 : xx; yy = yy < 0 ? 0 : yy >= H ? H - 1 : yy;
+                int64_t n = (int64_t)yy * W + xx;
+                near = kobj[n] == w && (!hit || fabs(kw[n] - d) < .015 * fabs(d));
+            }
+            ok[i] = near;
+        }
+        sample(img, W, H, C, &px, &py, 1, out + i * C);
+    }
+}

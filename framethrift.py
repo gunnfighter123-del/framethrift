@@ -14,6 +14,7 @@ For every frame it
 Needs nothing but Blender (numpy is bundled).
 """
 import argparse, ctypes, json, math, os, platform, shutil, sys, tempfile, time
+from concurrent.futures import ThreadPoolExecutor
 import bpy
 import numpy as np
 from mathutils import Vector
@@ -40,16 +41,28 @@ def load_native():
         lib.raster.argtypes = [p, n, p, i, i, p, p, p]
         lib.sample.argtypes = [p, i, i, i, p, p, n, p]
         lib.blur.argtypes = [p, i, i, i, i, p]
-        lib.raster.restype = lib.sample.restype = lib.blur.restype = None
+        lib.pull.argtypes = [p] * 13 + [i, i, i, i, i, p, p]
+        lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = None
         return lib
     except (OSError, AttributeError):
         return None
 
 
 NATIVE = load_native()
+POOL = ThreadPoolExecutor(min(8, os.cpu_count() or 1))       # the compiled loops and most of numpy run in parallel
+
+
+def bands(H):
+    """The rows of an image in slices, a few for every thread."""
+    n = max(1, min(4 * POOL._max_workers, H // 32))
+    return [slice(H * k // n, H * (k + 1) // n) for k in range(n)]
 
 
 VIEW = [1., 1.]      # exposure gain, and the brightest value the view transform still tells apart
+
+
+def each(fn, H):
+    list(POOL.map(fn, bands(H)))
 
 
 def tone(c):
@@ -80,6 +93,12 @@ def box_blur(x, r):
         shape[axis] = n
         x = ((c.take(hi, axis) - c.take(lo, axis)) / (hi - lo).reshape(shape)).astype(np.float32)
     return x
+
+
+def blurs(jobs, group):
+    """Several box blurs at once, as lists of so many results."""
+    done = list(POOL.map(lambda q: box_blur(*q), jobs))
+    return [done[k:k + group] for k in range(0, len(done), group)]
 
 
 def sample(img, x, y):
@@ -385,6 +404,11 @@ class Frame:
         R.seek(f)
         self.f, self.geo, self.M = f, Geometry(), R.camera()
         self.id, self.u, self.v = R.visibility(self.geo)
+        self.locate()
+        self.img = self.look = None      # look: the image with the doubt of the audit as an extra channel
+
+    def locate(self):
+        """Object and distance behind every pixel."""
         self.hit = self.id >= 0
         i = self.id[self.hit]
         self.bary = np.stack([self.u[self.hit], self.v[self.hit], 1 - self.u[self.hit] - self.v[self.hit]], 1)
@@ -395,12 +419,35 @@ class Frame:
         row = distance(self.M)
         self.w[self.hit] = p @ row[:3] + row[3]
         self.keys = list(self.geo.table)
-        self.img = self.look = None      # look: the image with the doubt of the audit as an extra channel
+
+
+def pull_native(T, K):
+    H, W = T.id.shape
+    img = np.ascontiguousarray(K.img if K.look is None else K.look, np.float32)
+    known = [k in K.geo.table and K.geo.table[k][1] == n for k, (_, n) in T.geo.table.items()]
+    place = {k: i for i, k in enumerate(K.keys)}
+    want = np.array([place[k] if q else -2 for k, q in zip(T.geo.table, known)] + [0], np.int32)
+    shift = np.array([K.geo.table[k][0] - s if q else 0 for (k, (s, _)), q in zip(T.geo.table.items(), known)] + [0], np.int64)
+    # direction behind a pixel of the background: between two points on its ray, a and b, linear in the pixel position
+    inv, ray = np.linalg.inv(T.M.astype(np.float64)), np.zeros((3, 4))
+    if np.abs(T.M[3, :3]).max() > 1e-9:
+        eye = inv @ [0, 0, 1, 0]
+        ray[:, :3] = inv[:3][:, [0, 1, 3]] + np.outer(-eye[:3] / eye[3], inv[3, [0, 1, 3]])
+    else:
+        ray[:, 2] = inv[:3, 2]
+    M, row = np.ascontiguousarray(K.M, np.float64), np.ascontiguousarray(distance(K.M), np.float64)
+    out, ok = np.empty((H, W, img.shape[2]), np.float32), np.empty((H, W), np.uint8)
+    ptr = [np.ascontiguousarray(q, t) for q, t in ((T.id, np.int64), (T.u, np.float32), (T.v, np.float32), (T.obj, np.int32), (shift, np.int64),
+           (want, np.int32), (K.geo.tri, np.float32), (M, np.float64), (row, np.float64), (ray, np.float64), (K.obj, np.int32), (K.w, np.float32), (img, np.float32))]
+    each(lambda y: NATIVE.pull(*(q.ctypes.data for q in ptr), W, H, img.shape[2], y.start, y.stop, out.ctypes.data, ok.ctypes.data), H)
+    return out, ok.astype(bool)
 
 
 def pull(T, K):
     """Colour of frame T fetched from key frame K. Returns image and mask of trustworthy pixels."""
     H, W = T.id.shape
+    if NATIVE:
+        return pull_native(T, K)
     idx = T.id[T.hit]
     j = T.geo.remap(K.geo)[idx]
     known = j >= 0
@@ -420,6 +467,8 @@ def pull(T, K):
         dw = d @ K.M[3, :3]
         dw = np.where(np.abs(dw) < 1e-9, 1e-9, dw)
         x[~T.hit], y[~T.hit], w[~T.hit] = d @ K.M[0, :3] / dw, d @ K.M[1, :3] / dw, dw
+        if np.abs(K.M[3, :3]).max() < 1e-9:              # without perspective the sky is one colour
+            x[~T.hit], y[~T.hit], w[~T.hit] = ndc[:, 0], ndc[:, 1], 1
     x, y = (x * .5 + .5) * W - .5, (.5 - y * .5) * H - .5
     ok = (w > 0) & (x > -.5) & (x < W - .5) & (y > -.5) & (y < H - .5)
     x, y = np.clip(np.nan_to_num(x), -1, W), np.clip(np.nan_to_num(y), -1, H)
@@ -454,30 +503,45 @@ def mend(img, hole, obj):
 
 
 def combine(T, A, B, limit):
+    H, W = T.id.shape
     t = (T.f - A.f) / (B.f - A.f)
     (ca, oa), (cb, ob) = pull(T, A), pull(T, B)
-    wa, wb = oa * (1 - t), ob * t
-    s = wa + wb
-    img = (ca * wa[..., None] + cb * wb[..., None]) / np.maximum(s, 1e-6)[..., None]
-    hole = s <= 0
-    img[hole] = (ca * (1 - t) + cb * t)[hole]
-    both = oa & ob
+    img, hole, both = np.empty_like(ca), ~(oa | ob), oa & ob
+
+    def blend(y):
+        a, b = ca[y], cb[y]
+        wa = np.where(ob[y], np.where(oa[y], 1 - t, 0), np.where(oa[y], 1, 1 - t)).astype(np.float32)[..., None]
+        img[y] = a * wa + b * (1 - wa)
+    each(blend, H)
+    seen = both.astype(np.float32)
     # where only one key frame saw the surface, its lighting is that key's, not this frame's:
     # borrow the brightness change measured on neighbouring pixels that both saw
-    for one, c in ((oa & ~ob, ca), (ob & ~oa, cb)):
-        if one.any() and both.any():
-            gain = np.ones(c.shape[:2] + (3,), np.float32)
-            for r in (64, 16):
-                m = box_blur(both.astype(np.float32), r)
-                near = m > .02
-                q = box_blur(img[..., :3] * both[..., None], r) / np.maximum(box_blur(c[..., :3] * both[..., None], r), 1e-6)
-                gain[near] = q[near]
-            img[one, :3] = c[one, :3] * np.clip(gain[one], .25, 4)
-    d = (tone(ca) - tone(cb)) * both[..., None]
+    alone = [(one, c) for one, c in ((oa & ~ob, ca), (ob & ~oa, cb)) if one.any()]
+    if both.any() and alone:
+        lit = lambda c: c[..., :3] * seen[..., None]
+        share, light, *keys = blurs([(q, r) for q in (seen, lit(img), *(lit(c) for _, c in alone)) for r in (64, 16)], 2)
+        for (one, c), key in zip(alone, keys):
+            gain = np.ones((int(one.sum()), 3), np.float32)
+            for m, now, then in zip(share, light, key):
+                near = m[one] > .02
+                gain[near] = (now[one] / np.maximum(then[one], 1e-6))[near]
+            img[one, :3] = c[one, :3] * np.clip(gain, .25, 4)
+    a, b, d = (np.empty((H, W, 3), np.float32) for _ in range(3))
+
+    def tones(y):
+        a[y], b[y] = tone(ca[y]), tone(cb[y])
+        d[y] = (a[y] - b[y]) * seen[y][..., None]
+    each(tones, H)
     # smooth brightness changes interpolate well and are checked by the audit; detail that moved does not
-    low = box_blur(d, 12) / np.maximum(box_blur(both.astype(np.float32), 12), 1e-3)[..., None]
-    a, b = tone(ca) - low, tone(cb)
-    moved = box_blur(np.maximum(beyond(a, b), beyond(b, a)) * both, 1) > limit * .6
+    (low, share), = blurs([(d, 12), (seen, 12)], 2)
+    far = np.empty((H, W), np.float32)
+
+    def differ(y):
+        z = slice(max(0, y.start - 1), min(H, y.stop + 1))
+        p, q = a[z] - low[z] / np.maximum(share[z], 1e-3)[..., None], b[z]
+        far[y] = (np.maximum(beyond(p, q), beyond(q, p)) * seen[z])[y.start - z.start:y.stop - z.start]
+    each(differ, H)
+    moved = box_blur(far, 1) > limit * .6
     # holes too small to be worth a repair take the colour of the same object next to them
     todo = hole.copy()
     for _ in range(2):
