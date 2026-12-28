@@ -265,7 +265,7 @@ class Renderer:
         dg = bpy.context.evaluated_depsgraph_get()
         r = self.S.render
         p = cam.evaluated_get(dg).calc_matrix_camera(dg, x=self.W, y=self.H, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
-        return np.array(p @ cam.evaluated_get(dg).matrix_world.inverted())
+        return np.array(p @ cam.evaluated_get(dg).matrix_world.normalized().inverted())     # Cycles ignores the scale of a camera
 
     def _run(self, scene, colorspace=None, depth="16"):
         path = os.path.join(self.tmp, "r.exr")
@@ -526,7 +526,8 @@ def judge(d, doubt, limit, enlarge):
     weak = cells(enlarge(size(box_blur(d, 2))) > limit * .6 + doubt * .5, .5)
     for _ in range(8):
         wide |= weak & (spread(wide.astype(np.float32), 1) > 0)
-    return wide | cells(enlarge(size(box_blur(d, 1))) > limit + doubt, .2)
+    sharp = enlarge(size(box_blur(d, 1)))
+    return wide | cells(sharp > limit + doubt, .2) | cells(sharp > 2 * limit + doubt, .05)        # small but glaring counts too
 
 
 def opened(bad):
@@ -565,10 +566,31 @@ def unbaked(S):
         for m in ob.modifiers:
             if m.type in ("CLOTH", "SOFT_BODY") and m.show_render and not m.point_cache.is_baked:
                 out.append(ob.name)
+            if m.type == "FLUID" and m.fluid_type == "DOMAIN" and not (m.domain_settings.cache_type != "REPLAY" and m.domain_settings.has_cache_baked_data):
+                out.append(ob.name)
+            if m.type == "DYNAMIC_PAINT" and m.canvas_settings and any(
+                    q.is_active and q.surface_format == "VERTEX" and not q.point_cache.is_baked for q in m.canvas_settings.canvas_surfaces):
+                out.append(ob.name)
         for p in ob.particle_systems:
             if (p.settings.type != "HAIR" or p.use_hair_dynamics) and p.settings.physics_type != "NO" and not p.point_cache.is_baked:
                 out.append(ob.name)
     return out
+
+
+def simulates(S):
+    """Does the scene hold a simulation zone of geometry nodes?"""
+    seen, todo = set(), [m.node_group for ob in S.objects for m in ob.modifiers if m.type == "NODES" and m.show_render and m.node_group]
+    while todo:
+        g = todo.pop()
+        if g.name_full in seen:
+            continue
+        seen.add(g.name_full)
+        for n in g.nodes:
+            if n.bl_idname == "GeometryNodeSimulationOutput":
+                return True
+            if getattr(n, "node_tree", None):
+                todo.append(n.node_tree)
+    return False
 
 
 class Job:
@@ -762,6 +784,11 @@ class Job:
 
     def run(self):
         t0 = time.time()
+        if self.R.hook is None and simulates(self.R.S):
+            # Blender remembers the frames it has played, after that they can be visited in any order
+            print("framethrift: playing the simulation nodes once from the start", flush=True)
+            for f in range(min(self.R.S.frame_start, self.start), self.end + 1):
+                self.R.S.frame_set(f)
         A = None
         a = self.start
         while True:

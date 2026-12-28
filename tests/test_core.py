@@ -95,7 +95,7 @@ class Fake(ft.Job):
         self.start, self.end, self.easy, self.done = start, end, easy, set(done)
         self.rejected = self.rest = self.tries = 0
         self.made, self.full_times, self.log, self.overhead, self.t_full = [], [], [], 0, 1e9
-        self.R = type("R", (), dict(spent={}, tmp="/nonexistent", seeking=0.))()
+        self.R = type("R", (), dict(spent={}, tmp="/nonexistent", seeking=0., hook=print))()
 
     def exists(self, f): return f in self.done
     def frame(self, f): return type("F", (), dict(f=f))()
