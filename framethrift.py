@@ -13,17 +13,40 @@ For every frame it
      and becomes a new key frame.
 Needs nothing but Blender (numpy is bundled).
 """
-import argparse, json, math, os, shutil, sys, tempfile, time
+import argparse, ctypes, json, math, os, platform, shutil, sys, tempfile, time
 import bpy
 import numpy as np
+from mathutils import Vector
 
-BLOCK = 16          # repair granularity, pixels
-PAD = 12            # extra border rendered around a repair, hides the seam and feeds the denoiser
-FEATHER = 8
+CELL = 8            # repair granularity, pixels
+PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
+BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
 GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 
 
 # ---------------------------------------------------------------- small image helpers
+
+def load_native():
+    """The compiled loops from native/, or None: numpy and Cycles then do the same work, only slower."""
+    if os.environ.get("FRAMETHRIFT_NATIVE") == "0":
+        return None
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native")
+    system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
+    cpu = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
+    try:
+        lib = ctypes.CDLL(os.path.join(here, f"core-{system}-{cpu}" + {"windows": ".dll", "macos": ".dylib"}.get(system, ".so")))
+        p, i, n = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
+        lib.raster.argtypes = [p, n, p, i, i, p, p, p]
+        lib.sample.argtypes = [p, i, i, i, p, p, n, p]
+        lib.blur.argtypes = [p, i, i, i, i, p]
+        lib.raster.restype = lib.sample.restype = lib.blur.restype = None
+        return lib
+    except (OSError, AttributeError):
+        return None
+
+
+NATIVE = load_native()
+
 
 def tone(c):
     """Perceptual-ish space in which errors are measured."""
@@ -32,6 +55,11 @@ def tone(c):
 
 def box_blur(x, r):
     """Separable box blur with edge clamping. x: (H, W) or (H, W, C)."""
+    if NATIVE:
+        x = np.ascontiguousarray(x, np.float32)
+        out = np.empty_like(x)
+        NATIVE.blur(x.ctypes.data, x.shape[1], x.shape[0], x.shape[2] if x.ndim > 2 else 1, r, out.ctypes.data)
+        return out
     for axis in (0, 1):
         n = x.shape[axis]
         c = np.cumsum(np.concatenate([np.zeros_like(x.take([0], axis)), x], axis), axis, dtype=np.float64)
@@ -45,6 +73,11 @@ def box_blur(x, r):
 def sample(img, x, y):
     """Catmull-Rom lookup at pixel coordinates, clamped to the local range so edges do not ring."""
     H, W = img.shape[:2]
+    if NATIVE:
+        img, x, y = (np.ascontiguousarray(q, np.float32) for q in (img, x, y))
+        out = np.empty((len(x), img.shape[2]), np.float32)
+        NATIVE.sample(img.ctypes.data, W, H, img.shape[2], x.ctypes.data, y.ctypes.data, len(x), out.ctypes.data)
+        return out
     x0, y0 = np.floor(x), np.floor(y)
     fx, fy = (x - x0).astype(np.float32), (y - y0).astype(np.float32)
     x0, y0 = x0.astype(np.int64), y0.astype(np.int64)
@@ -77,7 +110,7 @@ class Geometry:
         cache, parts, self.table, start = {}, [], {}, 0
         for inst in dg.object_instances:
             ob = inst.object
-            if ob.type not in GEOMETRY or not ob.visible_camera:
+            if ob.type not in GEOMETRY or not ob.visible_camera or ob.hide_render:
                 continue
             key = (ob.name_full, inst.parent.name_full if inst.is_instance and inst.parent else "",
                    tuple(inst.persistent_id) if inst.is_instance else ())
@@ -120,9 +153,32 @@ class Geometry:
         return out
 
 
+def sheet(co, k):
+    """Mesh of separate polygons with k corners each."""
+    n = co.size // 3
+    me = bpy.data.meshes.new("ft")
+    me.vertices.add(n)
+    me.vertices.foreach_set("co", co.astype(np.float32).ravel())
+    me.loops.add(n)
+    me.loops.foreach_set("vertex_index", np.arange(n, dtype=np.int32))
+    me.polygons.add(n // k)
+    me.polygons.foreach_set("loop_start", np.arange(0, n, k, dtype=np.int32))
+    me.update(calc_edges=True)
+    return me
+
+
+def raster(tri, M, W, H):
+    tri, M = np.ascontiguousarray(tri, np.float32), np.ascontiguousarray(M, np.float32)
+    i, u, v = np.empty((H, W), np.int64), np.empty((H, W), np.float32), np.empty((H, W), np.float32)
+    NATIVE.raster(tri.ctypes.data, len(tri), M.ctypes.data, W, H, i.ctypes.data, u.ctypes.data, v.ctypes.data)
+    return i, u, v
+
+
 class Renderer:
-    def __init__(self, scene, args):
-        self.S, self.args = scene, args
+    def __init__(self, scene, args, seek=None):
+        """seek(frame): sets the scene up for a frame, for animation driven by a script instead of keyframes"""
+        self.S, self.args, self.hook = scene, args, seek
+        self.now = None
         self.tmp = tempfile.mkdtemp(prefix="framethrift-")
         self.spent = dict(key=0., full=0., repair=0., visibility=0., audit=0., total=0.)
         r = scene.render
@@ -153,6 +209,13 @@ class Renderer:
         V.view_settings.view_transform = "Raw"
         V.render.resolution_x, V.render.resolution_y, V.render.film_transparent = self.W, self.H, True
         V.render.pixel_aspect_x, V.render.pixel_aspect_y = self.S.render.pixel_aspect_x, self.S.render.pixel_aspect_y
+        b = self.black = bpy.data.materials.new("framethrift black")
+        b.use_nodes = True
+        N = b.node_tree.nodes
+        N.clear()
+        e, o = N.new("ShaderNodeEmission"), N.new("ShaderNodeOutputMaterial")
+        e.inputs["Strength"].default_value = 0
+        b.node_tree.links.new(e.outputs[0], o.inputs["Surface"])
         m = self.vmat = bpy.data.materials.new("framethrift id")
         m.use_nodes = True
         N, L = m.node_tree.nodes, m.node_tree.links
@@ -163,7 +226,10 @@ class Renderer:
         L.new(e.outputs[0], o.inputs["Surface"])
 
     def seek(self, f):
-        self.S.frame_set(f)
+        if f == self.now:
+            return
+        self.now = f
+        self.hook(f) if self.hook else self.S.frame_set(f)
         bpy.context.view_layer.update()
 
     def camera(self):
@@ -193,15 +259,10 @@ class Renderer:
 
     def visibility(self, geo):
         """(triangle index or -1, barycentrics) per pixel."""
+        if NATIVE:
+            return raster(geo.tri, self.camera(), self.W, self.H)
         n = len(geo.tri)
-        me = bpy.data.meshes.new("ft")
-        me.vertices.add(n * 3)
-        me.vertices.foreach_set("co", geo.tri.ravel())
-        me.loops.add(n * 3)
-        me.loops.foreach_set("vertex_index", np.arange(n * 3, dtype=np.int32))
-        me.polygons.add(n)
-        me.polygons.foreach_set("loop_start", np.arange(0, n * 3, 3, dtype=np.int32))
-        me.update(calc_edges=True)
+        me = sheet(geo.tri, 3)
         d = np.zeros((n, 3, 3), np.float32)
         d[..., 0] = np.arange(1, n + 1)[:, None]
         d[:, 0, 1] = d[:, 1, 2] = 1
@@ -226,13 +287,49 @@ class Renderer:
     def full(self):
         return self._run(self.S)
 
-    def region(self, x0, y0, x1, y1):
+    def mask_depth(self):
+        """Distance at which a mask blocks camera rays pixel by pixel: as near as depth of field allows."""
+        cam = self.S.camera.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        cd, near = cam.data, cam.data.clip_start * 1.01
+        dof = cd.dof
+        if not dof.use_dof:
+            return near
+        focus = dof.focus_distance
+        if dof.focus_object:
+            focus = abs((cam.matrix_world.normalized().inverted() @ dof.focus_object.matrix_world.translation).z)
+        focus = max(focus, near)
+        fov = max(self.W, self.H)
+        if cd.type == "ORTHO":
+            return max(near, focus * (1 - BLUR * cd.ortho_scale * 2 * dof.aperture_fstop / fov))
+        lens = cd.lens * 1e-3 / (2 * dof.aperture_fstop)
+        return max(near, 1 / (1 / focus + BLUR / (max(lens, 1e-9) * cd.lens / min(cd.sensor_width, cd.sensor_height) * fov)))
+
+    def masked(self, cells):
+        """Path trace only the given cells: everything else is covered by a black sheet right in front of the lens,
+        which ends a camera ray at its first hit. The sheet is invisible to all other rays. One render call, however
+        scattered the cells are."""
+        M = self.camera().astype(np.float64)
+        cam = self.S.camera.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.normalized()
+        z = M @ np.array([*(cam @ Vector((0, 0, -self.mask_depth()))), 1])
+        y, x = np.nonzero(~cells)
+        x, y = (np.stack(q, 1).ravel() * CELL for q in ((x, x + 1, x + 1, x), (y, y, y + 1, y + 1)))
+        co = np.stack([x / self.W * 2 - 1, 1 - y / self.H * 2, np.full(len(x), z[2] / z[3]), np.ones(len(x))], 1) @ np.linalg.inv(M).T
+        me = sheet(co[:, :3] / co[:, 3:], 4)
+        me.materials.append(self.black)
+        ob = bpy.data.objects.new("ftm", me)
+        for k in ("diffuse", "glossy", "transmission", "volume_scatter", "shadow"):
+            setattr(ob, "visible_" + k, False)
+        self.S.collection.objects.link(ob)
         r = self.S.render
-        r.use_border = True
-        r.border_min_x, r.border_max_x = x0 / self.W, x1 / self.W
-        r.border_min_y, r.border_max_y = 1 - y1 / self.H, 1 - y0 / self.H
+        ys, xs = np.flatnonzero(cells.any(1)), np.flatnonzero(cells.any(0))
+        if len(ys):
+            r.use_border = True
+            r.border_min_x, r.border_max_x = xs[0] * CELL / self.W, min(1, (xs[-1] + 1) * CELL / self.W)
+            r.border_min_y, r.border_max_y = max(0, 1 - (ys[-1] + 1) * CELL / self.H), 1 - ys[0] * CELL / self.H
         px = self._run(self.S)
         r.use_border = False
+        bpy.data.objects.remove(ob)
+        bpy.data.meshes.remove(me)
         return px
 
     def small(self, div):
@@ -270,7 +367,7 @@ class Frame:
         self.w = np.full(self.id.shape, np.inf, np.float32)
         self.w[self.hit] = p @ self.M[3, :3] + self.M[3, 3]
         self.keys = list(self.geo.table)
-        self.img = None
+        self.img = self.look = None      # look: the image with the doubt of the audit as an extra channel
 
 
 def pull(T, K):
@@ -308,7 +405,23 @@ def pull(T, K):
             near |= (K.obj[q] == want) & (~T.hit | (np.abs(K.w[q] - np.where(T.hit, w, 0)) < .015 * np.abs(w)))
     ok &= near
     ok[T.hit] &= known
-    return sample(K.img, x.ravel(), y.ravel()).reshape(H, W, -1), ok
+    return sample(K.img if K.look is None else K.look, x.ravel(), y.ravel()).reshape(H, W, -1), ok
+
+
+def mend(img, hole, obj):
+    """Fill hole pixels from neighbours that show the same object. Changes img and hole."""
+    H, W = hole.shape
+    y, x = np.nonzero(hole)
+    s, n = np.zeros((len(y), img.shape[2]), np.float32), np.zeros(len(y), np.float32)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            q = np.clip(y + dy, 0, H - 1), np.clip(x + dx, 0, W - 1)
+            ok = ~hole[q] & (obj[q] == obj[y, x])
+            s += img[q] * ok[:, None]
+            n += ok
+    ok = n > 0
+    img[y[ok], x[ok]] = s[ok] / n[ok, None]
+    hole[y[ok], x[ok]] = False
 
 
 def combine(T, A, B, limit):
@@ -333,8 +446,13 @@ def combine(T, A, B, limit):
             img[one, :3] = c[one, :3] * np.clip(gain[one], .25, 4)
     d = (tone(ca) - tone(cb)) * both[..., None]
     # smooth brightness changes interpolate well and are checked by the audit; detail that moved does not
-    d = d - box_blur(d, 12) / np.maximum(box_blur(both.astype(np.float32), 12), 1e-3)[..., None] * both[..., None]
-    moved = box_blur(np.abs(d).max(2), 1) > limit
+    low = box_blur(d, 12) / np.maximum(box_blur(both.astype(np.float32), 12), 1e-3)[..., None]
+    a, b = tone(ca) - low, tone(cb)
+    moved = box_blur(np.maximum(beyond(a, b), beyond(b, a)) * both, 1) > limit * .6
+    # holes too small to be worth a repair take the colour of the same object next to them
+    todo = hole.copy()
+    for _ in range(2):
+        mend(img, todo, T.obj)
     return img, hole, moved
 
 
@@ -343,52 +461,54 @@ def shrink(x, div):
     return x[:H, :W].reshape(H // div, div, W // div, div, -1).mean((1, 3))
 
 
-def blocks(mask, share):
+def size(d):
+    return np.abs(d).max(2)
+
+
+def spread(x, r):
+    """Largest value within r pixels."""
+    for axis in (0, 1):
+        q, x = np.moveaxis(x, axis, 0), x.copy()
+        out = np.moveaxis(x, axis, 0)
+        for k in range(1, min(r, len(q) - 1) + 1):
+            np.maximum(out[k:], q[:-k], out=out[k:])
+            np.maximum(out[:-k], q[k:], out=out[:-k])
+    return x
+
+
+def beyond(a, b):
+    """How far a leaves the range that b covers in the 3x3 pixels around: subpixel shifts of an edge do not count."""
+    over = [np.maximum(a[..., c] - spread(b[..., c], 1), -spread(-b[..., c], 1) - a[..., c]) for c in range(3)]
+    return np.maximum(np.max(over, 0), 0)
+
+
+def cells(mask, share):
     H, W = mask.shape
-    h, w = math.ceil(H / BLOCK), math.ceil(W / BLOCK)
-    m = np.zeros((h * BLOCK, w * BLOCK), np.float32)
+    h, w = math.ceil(H / CELL), math.ceil(W / CELL)
+    m = np.zeros((h * CELL, w * CELL), np.float32)
     m[:H, :W] = mask
-    return m.reshape(h, BLOCK, w, BLOCK).mean((1, 3)) > share
+    return m.reshape(h, CELL, w, CELL).mean((1, 3)) > share
 
 
-def rectangles(bad, W, H, overhead):
-    """Cover bad blocks with few rectangles by recursive cuts. overhead: cost of one extra render call, in pixels."""
-    def fit(x0, y0, x1, y1):
-        """Tight block bounds of the bad blocks inside, their padded pixel rectangle and its cost."""
-        q = bad[y0:y1, x0:x1]
-        ys, xs = np.flatnonzero(q.any(1)), np.flatnonzero(q.any(0))
-        if not len(ys):
-            return None, None, 0
-        b = x0 + xs[0], y0 + ys[0], x0 + xs[-1] + 1, y0 + ys[-1] + 1
-        r = (max(0, b[0] * BLOCK - PAD), max(0, b[1] * BLOCK - PAD), min(W, b[2] * BLOCK + PAD), min(H, b[3] * BLOCK + PAD))
-        return b, tuple(int(v) for v in r), (r[2] - r[0]) * (r[3] - r[1]) + overhead
-
-    def cut(b, r, cost):
-        best = None
-        for x in range(b[0] + 1, b[2]):
-            c = fit(b[0], b[1], x, b[3]), fit(x, b[1], b[2], b[3])
-            if best is None or c[0][2] + c[1][2] < best[0]:
-                best = c[0][2] + c[1][2], c
-        for y in range(b[1] + 1, b[3]):
-            c = fit(b[0], b[1], b[2], y), fit(b[0], y, b[2], b[3])
-            if best is None or c[0][2] + c[1][2] < best[0]:
-                best = c[0][2] + c[1][2], c
-        if best is None or best[0] >= cost:
-            return [r], cost
-        parts = [cut(*c) for c in best[1] if c[0]]
-        return sum((p[0] for p in parts), []), sum(p[1] for p in parts)
-
-    if not bad.any():
-        return [], 0
-    return cut(*fit(0, 0, bad.shape[1], bad.shape[0]))
+def judge(d, doubt, limit, enlarge):
+    """Cells that the audit finds wrong. d: difference between the small render and the reused image."""
+    wide = cells(enlarge(size(box_blur(d, 4))) > limit, .2)     # noise averages out over an area, wrong lighting does not
+    # follow a wrong shadow or reflection to where it ends, so that no repair stops halfway through it
+    weak = cells(enlarge(size(box_blur(d, 2))) > limit * .6 + doubt * .5, .5)
+    for _ in range(8):
+        wide |= weak & (spread(wide.astype(np.float32), 1) > 0)
+    return wide | cells(enlarge(size(box_blur(d, 1))) > limit + doubt, .2)
 
 
-def ramp(n, a, b, size):
-    """Weight that fades in from an edge, except where the edge is the image border."""
-    i = np.arange(a, b)
-    up = np.ones(b - a) if a == 0 else np.clip((i - a - 1) / FEATHER, 0, 1)
-    dn = np.ones(b - a) if b == size else np.clip((b - i - 2) / FEATHER, 0, 1)
-    return np.minimum(up, dn).astype(np.float32)
+def opened(bad):
+    """Cells to path trace: the bad ones and their padding."""
+    return spread(bad.astype(np.float32), math.ceil(PAD / CELL)) > 0
+
+
+def weight(bad, H, W):
+    """1 on bad cells, fading out before the edge of the padding, where the mask may have bled in."""
+    m = np.kron(bad, np.ones((CELL, CELL), np.float32))[:H, :W].astype(np.float32)
+    return box_blur(spread(m, 3), 2)
 
 
 # ---------------------------------------------------------------- driver
@@ -398,7 +518,7 @@ class Plain:
 
 
 class Job:
-    def __init__(self, args):
+    def __init__(self, args, seek=None):
         S = bpy.context.scene
         if S.render.engine != "CYCLES":
             sys.exit("framethrift: only Cycles is supported (EEVEE frames are usually too cheap to be worth it)")
@@ -410,7 +530,7 @@ class Job:
             sys.exit("framethrift: compositor nodes are not supported. Turn off Compositing in the output settings.")
         if S.camera is None:
             sys.exit("framethrift: the scene has no camera")
-        self.a, self.R = args, Renderer(S, args)
+        self.a, self.R = args, Renderer(S, args, seek)
         self.start = args.start if args.start is not None else S.frame_start
         self.end = args.end if args.end is not None else S.frame_end
         self.log, self.shaded = [], 0.
@@ -482,42 +602,56 @@ class Job:
             self.rest = min(2 ** self.rejected, 32)
 
     def measure_overhead(self, F):
-        """A render call costs something even for a few pixels; express that in pixels."""
+        """What a repair costs before the first useful pixel, relative to a full frame."""
         self.R.seek(F.f)
         t = time.time()
-        self.timed("repair", self.R.region, 0, 0, BLOCK, BLOCK)
-        dt = time.time() - t
-        n = self.R.W * self.R.H
-        self.overhead = n * min(.9, dt / self.t_full)
+        self.timed("repair", self.R.masked, np.zeros((math.ceil(self.R.H / CELL), math.ceil(self.R.W / CELL)), bool))
+        self.overhead = min(.9, (time.time() - t) / self.t_full)
 
     def attempt(self, F, A, B):
-        """Reuse what can be reused. Returns list of rectangles to path trace and their cost (1 = a full frame)."""
+        """Reuse what can be reused. Returns the cells to path trace and their cost (1 = a full frame)."""
         a, R = self.a, self.R
-        F.img, hole, moved = self.timed("visibility", combine, F, A, B, a.threshold)
-        bad = blocks(hole, .01) | blocks(moved, .02)
         if a.audit:
-            R.seek(F.f)
-            truth = self.timed("audit", R.small, a.audit)
-            mine = shrink(F.img, a.audit)
-            h, w = min(truth.shape[0], mine.shape[0]), min(truth.shape[1], mine.shape[1])
-            e = np.abs(box_blur(tone(truth[:h, :w]) - tone(mine[:h, :w]), 1)).max(2) > a.threshold * .6
-            up = np.zeros(hole.shape, bool)
-            big = np.kron(e, np.ones((a.audit, a.audit), bool))
-            up[:big.shape[0], :big.shape[1]] = big
-            bad |= blocks(up, .10)
-        rects, cost = rectangles(bad, R.W, R.H, self.overhead)
-        return rects, cost / (R.W * R.H)
+            self.doubt(A)
+            self.doubt(B)
+        img, hole, moved = self.timed("visibility", combine, F, A, B, a.threshold)
+        F.img = img[..., :4]
+        bad = cells(hole, .04) | cells(moved, .08)
+        if a.audit:
+            bad |= judge(self.compare(F), img[..., 4], a.threshold * .6, self.enlarge)
+        return bad, self.overhead + float(opened(bad).mean()) if bad.any() else 0.
 
-    def finish(self, F, rects):
-        R = self.R
-        R.seek(F.f)
-        done = np.zeros((R.H, R.W), bool)
-        for x0, y0, x1, y1 in rects:
-            new = self.timed("repair", R.region, x0, y0, x1, y1)
-            m = (ramp(None, y0, y1, R.H)[:, None] * ramp(None, x0, x1, R.W)[None])[..., None]
-            F.img[y0:y1, x0:x1] = F.img[y0:y1, x0:x1] * (1 - m) + new[y0:y1, x0:x1] * m
-            done[y0:y1, x0:x1] = True
-        self.out(F, "reused", float(done.mean()))
+    def compare(self, F):
+        """The reused or key image against a small render of the same frame, both small."""
+        self.R.seek(F.f)
+        truth = self.timed("audit", self.R.small, self.a.audit)
+        mine = shrink(F.img, self.a.audit)
+        h, w = min(truth.shape[0], mine.shape[0]), min(truth.shape[1], mine.shape[1])
+        return tone(truth[:h, :w]) - tone(mine[:h, :w])
+
+    def enlarge(self, x):
+        k, out = self.a.audit, np.zeros((self.R.H, self.R.W), np.float32)
+        big = np.kron(x, np.ones((k, k), np.float32))[:self.R.H, :self.R.W]
+        out[:big.shape[0], :big.shape[1]] = big
+        return out
+
+    def doubt(self, K):
+        """How far the audit is off where the answer is known: on a key frame. Noise and denoising make a small
+        render differ from a large one, and that is not an error of the reuse. The doubt travels with the pixels."""
+        if K.look is None:
+            d = np.minimum(spread(size(box_blur(self.compare(K), 1)), 2), self.a.threshold)
+            K.look = np.concatenate([K.img, self.enlarge(d)[..., None]], 2)
+
+    def finish(self, F, bad):
+        R, share = self.R, 0.
+        if bad.any():
+            R.seek(F.f)
+            todo = opened(bad)
+            new = self.timed("repair", R.masked, todo)
+            m = weight(bad, R.H, R.W)[..., None]
+            F.img = F.img * (1 - m) + new * m
+            share = float(todo.mean())
+        self.out(F, "reused", share)
 
     def segment(self, A, B):
         """Fill the frames between two key frames, splitting where reuse does not pay."""
@@ -530,7 +664,7 @@ class Job:
             return
         mid = (A.f + B.f) // 2
         F = self.frame(mid)
-        rects, cost = self.attempt(F, A, B)
+        bad, cost = self.attempt(F, A, B)
         if cost > self.a.split:
             self.reject()
             self.key(mid, F, "full")
@@ -538,15 +672,15 @@ class Job:
             self.segment(F, B)
             return
         self.rejected = 0
-        self.finish(F, rects)
+        self.finish(F, bad)
         for f in range(A.f + 1, B.f):
             if f != mid:
                 F = self.frame(f)
-                rects, cost = self.attempt(F, A, B)
+                bad, cost = self.attempt(F, A, B)
                 if cost > .8:
                     self.key(f, F, "full")
                 else:
-                    self.finish(F, rects)
+                    self.finish(F, bad)
 
     def run(self):
         t0 = time.time()
@@ -586,7 +720,7 @@ class Job:
               f"about {speedup:.1f}x the speed of full renders (estimated from {len(self.full_times)} full frames)", flush=True)
 
 
-def main():
+def main(argv=None, seek=None):
     p = argparse.ArgumentParser(prog="framethrift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", required=True, help="output folder (PNG frames and report.json)")
     p.add_argument("--start", type=int)
@@ -597,12 +731,13 @@ def main():
     p.add_argument("--split", type=float, default=.6, help="render the middle frame in full when repairing costs more than this share of a full frame (default 0.6)")
     p.add_argument("--resume", action="store_true", help="continue an interrupted render in the same output folder")
     p.add_argument("--cycles-device", help="handled by Blender itself, e.g. OPTIX, CUDA, HIP, METAL, CPU")
-    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    if argv is None:
+        argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     a = p.parse_args(argv)
     if a.stride < 1 or a.audit < 0:
         p.error("--stride must be at least 1 and --audit at least 0")
     a.out = os.path.abspath(a.out)
-    Job(a).run()
+    Job(a, seek).run()
 
 
 if __name__ == "__main__":

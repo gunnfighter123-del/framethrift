@@ -14,18 +14,52 @@ class Core(unittest.TestCase):
         got = ft.sample(img, x.ravel() + 1, y.ravel()).reshape(img.shape)
         np.testing.assert_allclose(got[:, :-1], img[:, 1:], atol=1e-5)
 
-    def test_rectangles_cover_every_bad_block(self):
+    def test_repair_covers_every_bad_cell_and_never_uses_masked_pixels(self):
         rng = np.random.default_rng(1)
         for share in (0, .01, .1, .6, 1):
-            bad = rng.random((23, 40)) < share
-            rects, cost = ft.rectangles(bad, 640, 360, 1500)
-            done = np.zeros((360, 640), bool)
-            for x0, y0, x1, y1 in rects:
-                self.assertTrue(0 <= x0 < x1 <= 640 and 0 <= y0 < y1 <= 360)
-                # only the part with full weight counts, the rest is the feathered seam
-                m = ft.ramp(None, y0, y1, 360)[:, None] * ft.ramp(None, x0, x1, 640)[None]
-                done[y0:y1, x0:x1] |= m >= 1
-            self.assertTrue(done[np.kron(bad, np.ones((16, 16), bool))[:360]].all())
+            bad = rng.random((45, 80)) < share
+            full = lambda c: np.kron(c, np.ones((ft.CELL, ft.CELL), bool))[:356, :640]
+            m = ft.weight(bad, 356, 640)
+            self.assertTrue((m[full(bad)] > .999).all())
+            closed = ft.spread((~full(ft.opened(bad))).astype(np.float32), ft.BLUR) > 0
+            self.assertTrue((m[closed & ~full(bad)] < 1e-6).all())
+
+    def test_spread_is_a_moving_maximum(self):
+        x = np.random.default_rng(2).random((9, 14), np.float32)
+        want = np.array([[x[max(0, i - 2):i + 3, max(0, j - 2):j + 3].max() for j in range(14)] for i in range(9)])
+        np.testing.assert_array_equal(ft.spread(x, 2), want)
+
+    def test_compiled_loops_equal_numpy(self):
+        if not ft.NATIVE:
+            self.skipTest("no compiled library for this system")
+        rng = np.random.default_rng(3)
+        img, x, y = rng.random((37, 53, 4), np.float32), rng.uniform(-3, 56, 4000), rng.uniform(-3, 40, 4000)
+        work = lambda: [ft.sample(img, x, y)] + [ft.box_blur(q, r) for q in (img, img[..., 0]) for r in (1, 5, 64)]
+        a, lib = work(), ft.NATIVE
+        try:
+            ft.NATIVE = None
+            b = work()
+        finally:
+            ft.NATIVE = lib
+        for p, q in zip(a, b):
+            np.testing.assert_allclose(p, q, atol=2e-5)
+
+    def test_rasteriser_nearest_triangle_and_near_plane(self):
+        if not ft.NATIVE:
+            self.skipTest("no compiled library for this system")
+        # clip matrix of a camera at the origin looking down -z, near .1, far 100
+        n, f = .1, 100.
+        M = np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, -(f + n) / (f - n), -2 * f * n / (f - n)], [0, 0, -1, 0]], np.float32)
+        far = [[-9, -9, -5], [9, -9, -5], [0, 20, -5]]
+        close = [[-.5, -.5, -1], [.5, -.5, -1], [0, .5, -1]]
+        floor = [[-50, -1, 10], [50, -1, 10], [0, -1, -90]]           # starts behind the camera
+        i, u, v = ft.raster(np.array([far, close, floor], np.float32), M, 64, 64)
+        self.assertEqual((i[32, 32], i[2, 32]), (1, 0))
+        self.assertEqual(i[63, 2], 2)
+        p = np.array(floor)
+        b = np.array([u[63, 2], v[63, 2], 1 - u[63, 2] - v[63, 2]])
+        x, y, z = b @ p
+        np.testing.assert_allclose([x / -z, y / -z], [(2.5 / 64) * 2 - 1, 1 - (63.5 / 64) * 2], atol=1e-3)
 
     def test_blur_keeps_constant(self):
         np.testing.assert_allclose(ft.box_blur(np.full((9, 11, 3), .3, np.float32), 2), .3, atol=1e-6)
