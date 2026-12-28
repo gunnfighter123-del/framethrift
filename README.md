@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered.
+There is nothing to install besides Blender. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
@@ -22,9 +22,9 @@ There is nothing to install besides Blender. The output is PNG frames plus `repo
 |---|---|---|---|---|---|---|---|
 | Camera walks through a still room | 296 s | 122 s | **2.4x** | 29% | 51.3 dB (worst 49.6) | 47.8 dB | 42.1 dB (worst 37.0) |
 | Twisting character, mirror, swinging lamp | 267 s | 174 s | **1.5x** | 49% | 49.7 dB (worst 45.3) | 51.0 dB | 45.3 dB (worst 43.0) |
-| Worst case: nine spinning objects, glass, lightning | 352 s | 386 s | **0.9x** | 96% | 53.4 dB (worst 53.3) | 39.1 dB | 31.0 dB (worst 31.0) |
+| Worst case: nine spinning objects, glass, lightning | 352 s | 359 s | **1.0x** | 100% | rendered in full | 39.1 dB | not compared |
 
-The third scene is there on purpose: almost nothing can be reused, so the tool renders nearly everything (23 of 25 frames in full) and ends up 10% slower. Its quality columns rest on only two frames.
+The third scene is there on purpose: almost nothing can be reused. The tool notices, stops trying for a while and renders every frame in full, which costs 2% extra. (The first two rows were measured with the first version; the change since then only affects scenes where reuse keeps failing.)
 
 In the second scene the light keeps moving, and reused areas can be off in brightness between key frames: typically 3 levels out of 255 in the worst spot of a frame, 7 at most. Lower `--threshold` if that matters to you.
 
@@ -32,7 +32,7 @@ In the second scene the light keeps moving, and reused areas can be off in brigh
 - *Optical flow* is the usual shortcut (frames guessed from the images alone, here OpenCV DIS), given as many key frames as framethrift's path tracing budget would buy. RIFE was not tested.
 - Quality is measured only on frames that are not key frames.
 
-**Not measured yet: a GPU.** The numbers above are from a CPU. The GPU path has not been run at all yet. On a GPU the fixed cost per render call weighs more, so cheap frames (under a second or so) will probably gain little. If you try it, please open an issue with your `report.json` and the time of a normal render.
+**Not measured yet: a GPU.** The numbers above are from a CPU. The GPU path has not been run at all yet. On a GPU the fixed cost per render call weighs more, so cheap frames (under a second or so) will probably gain little. If you try it, please open an issue with your `report.json`.
 
 ## How it works
 
@@ -42,7 +42,7 @@ In the second scene the light keeps moving, and reused areas can be off in brigh
    - its surface was hidden or outside the picture in both key frames,
    - the two key frames disagree about its detail (reflections, glass, shadow edges),
    - or it does not match the *audit*, a quarter-resolution render of the real frame. This is what catches things neither key frame knows about, such as a lightning flash.
-4. **Repair.** Rejected blocks are grouped into rectangles and path traced at full quality. If that would cost more than 60% of a frame, the frame is rendered in full and becomes a new key frame.
+4. **Repair.** Rejected blocks are grouped into rectangles and path traced at full quality. If that would cost more than 60% of a frame, the frame is rendered in full and becomes a new key frame. If that keeps happening, the tool renders plain full frames for a while before it tries again.
 
 ## When it helps, and when it does not
 
@@ -64,6 +64,7 @@ Hair, particles drawn as curves, and volumes are not in the visibility buffer; o
 | `--threshold` | 0.05 | error that triggers a repair, lower is stricter |
 | `--audit` | 4 | audit at 1/N resolution, 0 turns it off |
 | `--split` | 0.6 | repair cost at which a frame is rendered in full instead |
+| `--resume` | off | continue an interrupted render in the same folder; refuses if the settings changed |
 | `--cycles-device` | from the file | passed to Blender, for example `OPTIX` |
 
 ## Reproduce the numbers

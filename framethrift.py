@@ -247,7 +247,8 @@ class Renderer:
         im.pixels.foreach_set(img[::-1].astype(np.float32).ravel())
         s = self.S.render.image_settings
         s.file_format, s.color_mode, s.color_depth = "PNG", "RGBA" if self.S.render.film_transparent else "RGB", "8"
-        im.save_render(path, scene=self.S)
+        im.save_render(path + ".part.png", scene=self.S)
+        os.replace(path + ".part.png", path)             # an interrupted run never leaves half a frame behind
         bpy.data.images.remove(im)
 
 
@@ -392,6 +393,10 @@ def ramp(n, a, b, size):
 
 # ---------------------------------------------------------------- driver
 
+class Plain:
+    """A finished frame that nothing else depends on."""
+
+
 class Job:
     def __init__(self, args):
         S = bpy.context.scene
@@ -409,7 +414,31 @@ class Job:
         self.start = args.start if args.start is not None else S.frame_start
         self.end = args.end if args.end is not None else S.frame_end
         self.log, self.shaded = [], 0.
+        self.full_times, self.rejected, self.rest = [], 0, 0
         os.makedirs(args.out, exist_ok=True)
+        self.check_settings()
+
+    def check_settings(self):
+        """--resume must not mix frames made with different settings."""
+        S, a = self.R.S, self.a
+        now = dict(file=os.path.basename(bpy.data.filepath), size=[self.R.W, self.R.H], samples=S.cycles.samples, seed=S.cycles.seed,
+                   start=self.start, stride=a.stride, threshold=a.threshold, audit=a.audit, split=a.split)
+        path = os.path.join(a.out, "settings.json")
+        if a.resume and os.path.exists(path):
+            with open(path) as h:
+                old = json.load(h)
+            if old != now:
+                sys.exit("framethrift: cannot resume, these settings changed: " + ", ".join(k for k in now if old.get(k) != now[k]))
+        elif a.resume and any(self.exists(f) for f in range(self.start, self.end + 1)):
+            sys.exit("framethrift: cannot resume, the folder has frames but no settings.json")
+        with open(path, "w") as h:
+            json.dump(now, h, indent=1)
+
+    def path(self, f):
+        return os.path.join(self.a.out, f"{f:04d}.png")
+
+    def exists(self, f):
+        return os.path.exists(self.path(f))
 
     def timed(self, kind, fn, *q):
         t = time.time()
@@ -418,7 +447,7 @@ class Job:
         return r
 
     def out(self, F, how, share):
-        self.R.save(F.img, os.path.join(self.a.out, f"{F.f:04d}.png"))
+        self.R.save(F.img, self.path(F.f))
         self.log.append(dict(frame=F.f, how=how, shaded=round(share, 4)))
         self.shaded += share
         print(f"framethrift: frame {F.f} {how}, {100 * share:.1f}% path traced", flush=True)
@@ -431,9 +460,26 @@ class Job:
         self.R.seek(f)
         t = time.time()
         F.img = self.timed(kind, self.R.full)
-        self.t_full = min(getattr(self, "t_full", 1e9), time.time() - t)
+        self.full_times.append(time.time() - t)
+        self.t_full = min(self.full_times)
         self.out(F, "full", 1.)
         return F
+
+    def plain(self, f):
+        """A full frame that will not serve as a key frame: no visibility buffer, no audit."""
+        F = Plain()
+        F.f = f
+        self.R.seek(f)
+        t = time.time()
+        F.img = self.timed("full", self.R.full)
+        self.full_times.append(time.time() - t)
+        self.out(F, "full", 1.)
+
+    def reject(self):
+        """Reuse keeps failing: stop trying for a while, twice as long each time."""
+        self.rejected += 1
+        if self.rejected >= 2:
+            self.rest = min(2 ** self.rejected, 32)
 
     def measure_overhead(self, F):
         """A render call costs something even for a few pixels; express that in pixels."""
@@ -443,7 +489,6 @@ class Job:
         dt = time.time() - t
         n = self.R.W * self.R.H
         self.overhead = n * min(.9, dt / self.t_full)
-        self.small_ok = dt < .5 * self.t_full
 
     def attempt(self, F, A, B):
         """Reuse what can be reused. Returns list of rectangles to path trace and their cost (1 = a full frame)."""
@@ -478,14 +523,21 @@ class Job:
         """Fill the frames between two key frames, splitting where reuse does not pay."""
         if B.f - A.f < 2:
             return
+        if self.rest > 0:
+            for f in range(A.f + 1, B.f):
+                self.plain(f)
+            self.rest -= B.f - A.f - 1
+            return
         mid = (A.f + B.f) // 2
         F = self.frame(mid)
         rects, cost = self.attempt(F, A, B)
         if cost > self.a.split:
+            self.reject()
             self.key(mid, F, "full")
             self.segment(A, F)
             self.segment(F, B)
             return
+        self.rejected = 0
         self.finish(F, rects)
         for f in range(A.f + 1, B.f):
             if f != mid:
@@ -498,20 +550,40 @@ class Job:
 
     def run(self):
         t0 = time.time()
-        A = self.key(self.start)
-        self.measure_overhead(A)
-        while A.f < self.end:
-            B = self.key(min(A.f + self.a.stride, self.end))
-            self.segment(A, B)
-            A = B
+        A = None
+        a = self.start
+        while True:
+            b = min(a + self.a.stride, self.end)
+            if self.a.resume and all(self.exists(f) for f in range(a, b + 1)):
+                A = None
+            else:
+                A = A or self.key(a)
+                if not hasattr(self, "overhead"):
+                    self.measure_overhead(A)
+                if b > a:
+                    B = self.key(b)
+                    self.segment(A, B)
+                    A = B
+            a = b
+            if a >= self.end:
+                break
         n = self.end - self.start + 1
         sp = self.R.spent
         sp["total"] = time.time() - t0
-        rep = dict(frames=n, seconds={k: round(v, 2) for k, v in sp.items()}, full_frame_seconds=round(self.t_full, 3),
-                   path_traced_share=round(self.shaded / n, 4), log=sorted(self.log, key=lambda q: q["frame"]))
-        json.dump(rep, open(os.path.join(self.a.out, "report.json"), "w"), indent=1)
         shutil.rmtree(self.R.tmp, ignore_errors=True)
-        print(f"framethrift: {n} frames in {sp['total']:.0f}s, {100 * self.shaded / n:.0f}% of pixels path traced", flush=True)
+        if not self.log:
+            print("framethrift: nothing to do, every frame is already there", flush=True)
+            return
+        made = len({q["frame"] for q in self.log})
+        typical = float(np.median(self.full_times))
+        speedup = made * typical / sp["total"]
+        rep = dict(frames=n, kept=n - made, seconds={k: round(v, 2) for k, v in sp.items()}, full_frame_seconds=round(typical, 3),
+                   estimated_speedup=round(speedup, 2), path_traced_share=round(self.shaded / made, 4),
+                   log=sorted(self.log, key=lambda q: q["frame"]))
+        with open(os.path.join(self.a.out, "report.json"), "w") as h:
+            json.dump(rep, h, indent=1)
+        print(f"framethrift: {made} frames in {sp['total']:.0f}s, {100 * self.shaded / made:.0f}% of pixels path traced, "
+              f"about {speedup:.1f}x the speed of full renders (estimated from {len(self.full_times)} full frames)", flush=True)
 
 
 def main():
@@ -523,6 +595,7 @@ def main():
     p.add_argument("--threshold", type=float, default=.05, help="error that triggers a repair; lower is stricter (default 0.05)")
     p.add_argument("--audit", type=int, default=4, help="audit render is 1/N of the resolution; 0 turns it off (default 4)")
     p.add_argument("--split", type=float, default=.6, help="render the middle frame in full when repairing costs more than this share of a full frame (default 0.6)")
+    p.add_argument("--resume", action="store_true", help="continue an interrupted render in the same output folder")
     p.add_argument("--cycles-device", help="handled by Blender itself, e.g. OPTIX, CUDA, HIP, METAL, CPU")
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     a = p.parse_args(argv)
