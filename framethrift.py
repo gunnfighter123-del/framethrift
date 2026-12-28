@@ -18,6 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
+VERSION = 3
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
@@ -178,7 +179,7 @@ class Renderer:
     def __init__(self, scene, args, seek=None):
         """seek(frame): sets the scene up for a frame, for animation driven by a script instead of keyframes"""
         self.S, self.args, self.hook = scene, args, seek
-        self.now = None
+        self.now, self.seeking = None, 0.
         self.tmp = tempfile.mkdtemp(prefix="framethrift-")
         self.spent = dict(key=0., full=0., repair=0., visibility=0., audit=0., total=0.)
         r = scene.render
@@ -228,9 +229,10 @@ class Renderer:
     def seek(self, f):
         if f == self.now:
             return
-        self.now = f
+        t, self.now = time.time(), f
         self.hook(f) if self.hook else self.S.frame_set(f)
         bpy.context.view_layer.update()
+        self.seeking += time.time() - t
 
     def camera(self):
         """World to clip matrix of the current frame."""
@@ -526,10 +528,13 @@ class Job:
             sys.exit("framethrift: motion blur is not supported. Turn it off, or add it afterwards.")
         if S.render.use_border:
             print("framethrift: the render region is ignored, whole frames are rendered")
-        if S.render.use_compositing and getattr(S, "compositing_node_group", None):
+        nodes = getattr(S, "compositing_node_group", None) or (bpy.app.version < (5, 0) and S.use_nodes and S.node_tree)
+        if S.render.use_compositing and nodes:
             sys.exit("framethrift: compositor nodes are not supported. Turn off Compositing in the output settings.")
         if S.camera is None:
             sys.exit("framethrift: the scene has no camera")
+        if S.camera.type != "CAMERA" or S.camera.data.type not in ("PERSP", "ORTHO"):
+            sys.exit("framethrift: only perspective and orthographic cameras are supported")
         self.a, self.R = args, Renderer(S, args, seek)
         self.start = args.start if args.start is not None else S.frame_start
         self.end = args.end if args.end is not None else S.frame_end
@@ -541,7 +546,7 @@ class Job:
     def check_settings(self):
         """--resume must not mix frames made with different settings."""
         S, a = self.R.S, self.a
-        now = dict(file=os.path.basename(bpy.data.filepath), size=[self.R.W, self.R.H], samples=S.cycles.samples, seed=S.cycles.seed,
+        now = dict(version=VERSION, file=os.path.basename(bpy.data.filepath), size=[self.R.W, self.R.H], samples=S.cycles.samples, seed=S.cycles.seed,
                    start=self.start, stride=a.stride, threshold=a.threshold, audit=a.audit, split=a.split)
         path = os.path.join(a.out, "settings.json")
         if a.resume and os.path.exists(path):
@@ -609,7 +614,7 @@ class Job:
         self.overhead = min(.9, (time.time() - t) / self.t_full)
 
     def attempt(self, F, A, B):
-        """Reuse what can be reused. Returns the cells to path trace and their cost (1 = a full frame)."""
+        """Reuse what can be reused. Returns the bad cells and the share of the frame to path trace."""
         a, R = self.a, self.R
         if a.audit:
             self.doubt(A)
@@ -619,7 +624,7 @@ class Job:
         bad = cells(hole, .04) | cells(moved, .08)
         if a.audit:
             bad |= judge(self.compare(F), img[..., 4], a.threshold * .6, self.enlarge)
-        return bad, self.overhead + float(opened(bad).mean()) if bad.any() else 0.
+        return bad, float(opened(bad).mean())
 
     def compare(self, F):
         """The reused or key image against a small render of the same frame, both small."""
@@ -647,7 +652,10 @@ class Job:
         if bad.any():
             R.seek(F.f)
             todo = opened(bad)
+            t = time.time()
             new = self.timed("repair", R.masked, todo)
+            # the first repair of a run is slow (shaders, caches), so keep the best estimate seen
+            self.overhead = min(self.overhead, max(.02, (time.time() - t) / self.t_full - float(todo.mean())))
             m = weight(bad, R.H, R.W)[..., None]
             F.img = F.img * (1 - m) + new * m
             share = float(todo.mean())
@@ -662,10 +670,12 @@ class Job:
                 self.plain(f)
             self.rest -= B.f - A.f - 1
             return
+        if self.a.audit:
+            self.doubt(A)
+            self.doubt(B)
         mid = (A.f + B.f) // 2
-        F = self.frame(mid)
-        bad, cost = self.attempt(F, A, B)
-        if cost > self.a.split:
+        F, bad, share, pays = self.tried(mid, A, B)
+        if share > self.a.split or not pays:
             self.reject()
             self.key(mid, F, "full")
             self.segment(A, F)
@@ -675,12 +685,20 @@ class Job:
         self.finish(F, bad)
         for f in range(A.f + 1, B.f):
             if f != mid:
-                F = self.frame(f)
-                bad, cost = self.attempt(F, A, B)
-                if cost > .8:
+                F, bad, share, _ = self.tried(f, A, B)
+                if share + self.overhead > .9:           # the checking is already paid for, only the repair counts
                     self.key(f, F, "full")
                 else:
                     self.finish(F, bad)
+
+    def tried(self, f, A, B):
+        """Frame f from the key frames A and B: the frame, its bad cells, their share, and whether all of it is
+        cheaper than a full render."""
+        t, self.R.seeking = time.time(), 0.
+        F = self.frame(f)
+        bad, share = self.attempt(F, A, B)
+        checking = time.time() - t - self.R.seeking      # a full render has to set the scene up as well
+        return F, bad, share, checking + (share + self.overhead * (share > 0)) * self.t_full < self.t_full
 
     def run(self):
         t0 = time.time()
@@ -728,7 +746,7 @@ def main(argv=None, seek=None):
     p.add_argument("--stride", type=int, default=12, help="longest distance between key frames (default 12)")
     p.add_argument("--threshold", type=float, default=.05, help="error that triggers a repair; lower is stricter (default 0.05)")
     p.add_argument("--audit", type=int, default=4, help="audit render is 1/N of the resolution; 0 turns it off (default 4)")
-    p.add_argument("--split", type=float, default=.6, help="render the middle frame in full when repairing costs more than this share of a full frame (default 0.6)")
+    p.add_argument("--split", type=float, default=.5, help="render the middle frame in full when more than this share of it needs path tracing (default 0.5)")
     p.add_argument("--resume", action="store_true", help="continue an interrupted render in the same output folder")
     p.add_argument("--cycles-device", help="handled by Blender itself, e.g. OPTIX, CUDA, HIP, METAL, CPU")
     if argv is None:

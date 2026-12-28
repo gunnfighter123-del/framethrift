@@ -68,11 +68,11 @@ class Core(unittest.TestCase):
 class Fake(ft.Job):
     """The scheduling logic without any rendering. easy(f) says whether reuse works on frame f."""
     def __init__(self, start, end, stride, easy, done=()):
-        self.a = type("A", (), dict(resume=bool(done), stride=stride, split=.6))()
+        self.a = type("A", (), dict(resume=bool(done), stride=stride, split=.5, audit=0))()
         self.start, self.end, self.easy, self.done = start, end, easy, set(done)
         self.rejected = self.rest = self.tries = 0
-        self.made, self.full_times, self.log, self.overhead = [], [], [], 1
-        self.R = type("R", (), dict(spent={}, tmp="/nonexistent"))()
+        self.made, self.full_times, self.log, self.overhead, self.t_full = [], [], [], 0, 1e9
+        self.R = type("R", (), dict(spent={}, tmp="/nonexistent", seeking=0.))()
 
     def exists(self, f): return f in self.done
     def frame(self, f): return type("F", (), dict(f=f))()
@@ -100,6 +100,13 @@ class Schedule(unittest.TestCase):
     def test_tries_again_when_the_scene_calms_down(self):
         j = self.run_job(1, 241, 12, lambda f: f > 60)
         self.assertGreater(j.tries, 130)
+
+    def test_gives_up_when_checking_costs_more_than_rendering(self):
+        j = Fake(1, 241, 12, lambda f: True)
+        j.t_full = 1e-12
+        with contextlib.redirect_stdout(io.StringIO()): j.run()
+        self.assertEqual(sorted(j.made), list(range(1, 242)))
+        self.assertLess(j.tries, 241 * .15)
 
     def test_resume_fills_only_the_gaps(self):
         done = [f for f in range(1, 50) if not 14 <= f <= 20]

@@ -7,6 +7,7 @@ import bpy
 import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 p = argparse.ArgumentParser()
+# the 25 frames are rendered twice in full (two seeds) and once per tool
 p.add_argument("out"); p.add_argument("--tool", nargs="*", default=[os.path.join(HERE, "..", "framethrift.py")])
 p.add_argument("--size", type=int, default=1080, help="long side; the scenes are 16:9"); p.add_argument("--samples", type=int, default=64)
 p.add_argument("--device", default="OPTIX"); p.add_argument("--scenes", default="walk,mirror")
