@@ -40,14 +40,27 @@ The cheaper the frame, the smaller the gain, because finding the reusable pixels
 | Twisting character, mirror, swinging lamp | 267 s | 126 s | **2.1x** | 32% | 44.7 dB (worst 41.4) | 51.0 dB | 42.9 dB (worst 39.5) |
 | Worst case: nine spinning objects, glass, lightning | 352 s | 310 s | **1.1x** | 79% | 48.1 dB (worst 46.8) | 39.1 dB | 29.8 dB (worst 17.0) |
 
-- *Two full renders* compares two complete renders that differ only in their noise seed. A score near it cannot be told apart from ordinary render noise. The second scene stays below it: the light keeps moving there, and reused areas lag a little in brightness. Lower `--threshold` if that matters to you.
+- *Two full renders* compares two complete renders that differ only in their noise seed. It shows how much ordinary render noise alone changes the picture. The second scene stays below it: the light keeps moving there, and reused areas lag a little in brightness. Lower `--threshold` if that matters to you.
 - *Optical flow* is the usual shortcut (frames guessed from the images alone, here OpenCV DIS), given as many key frames as framethrift's path tracing budget would buy. RIFE was not tested.
 - Quality is measured only on frames that are not key frames. framethrift and the full render use the same noise seed, here and in the GPU table, so repaired pixels are compared with nearly the same samples. That flatters the PSNR, while *two full renders* have different noise. Read the two columns as a rough guide, not as a contest.
 - Seven more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x, hair 2.1x, smoke 1.2x, a flickering lamp and a torch 1.1x, a cloud of glowing particles 1.0x (nothing reused, every frame rendered in full).
 
 We also use it on a short film of our own: vertical 720x1280, 12 samples, characters, depth of field, three shots of 13 frames on the same CPU. Those took 1.6x, 1.9x and 2.9x less time. Another shot, a hard cut followed by a running figure, gained nothing (1.0x, measured at 360x640 with a slightly older version).
 
-**Would fewer samples not do the same?** We checked that on two of those shots, at 360x640. Judged against a 160-sample render, framethrift frames were as close as the full 12-sample render (within 0.3 dB). Full renders cut to about half the samples, which costs roughly the same time as framethrift, were 2 dB worse and flickered more.
+**Would fewer samples not do the same?** Often, yes. Try that first. We compared framethrift with a full render whose sample count was cut until it took the same time, and judged both against an independent render with many more samples and another noise seed.
+
+| 480x270, 64 samples, denoised, CPU | framethrift | Fewer samples, same time |
+|---|---|---|
+| Still room | **46.2 dB** | 45.0 dB |
+| Television showing static | **48.9 dB** | 47.5 dB |
+| Mirror | 43.3 dB | 43.5 dB |
+| Glass | 43.0 dB | **43.5 dB** |
+| Hair | 46.0 dB | **47.1 dB** |
+| Flickering lamp and a torch | 47.7 dB | **49.7 dB** |
+
+One run and six frames per scene; differences below about 0.4 dB mean nothing here. In five of the six scenes the full render with fewer samples also flickered less. framethrift left fewer visible blotches in the mirror scene (0.09% of blocks against 0.66%) and the glass scene (0.04% against 0.15%). It was 1.5 to 2.7 dB behind the full 64-sample render.
+
+With very few samples the balance was different: on two shots of our film, at 12 samples and 360x640, framethrift was within 0.3 dB of the full render, while cutting the samples to about half cost 2 dB and flickered more. We have not made this comparison on a GPU.
 
 ## How it works
 

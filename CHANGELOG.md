@@ -12,7 +12,7 @@
 - Fixed: exposure settings, orthographic and scaled cameras, simulation nodes, objects hidden in the viewport, compositor detection in Blender 5.
 - 34 small test scenes, rendered both ways and compared frame by frame, then once more with motion blur together with 3 fast ones. 23 unit tests.
 
-Known limits: small, faint changes that appear only between two key frames can be missed at the default threshold. The add-on has been tried on Linux only. Motion blur has not been tried on a GPU. The macOS builds have not been run on a Mac.
+Known limits: at 64 samples with denoising, a plain render with fewer samples and the same render time was as good or better in four of six test scenes (see the README). small, faint changes that appear only between two key frames can be missed at the default threshold. The add-on has been tried on Linux only. Motion blur has not been tried on a GPU. The macOS builds have not been run on a Mac.
 
 ## Before 1.0
 
