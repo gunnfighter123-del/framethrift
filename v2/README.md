@@ -27,7 +27,8 @@ Not a speed measurement. One run each.
 
 Plain Cycles with few samples is the comparison that counts. walk: 1, 2, 4, 8, 12, 16 samples gave 38.0, 40.0, 42.0, 43.4,
 44.1, 45.0 dB. V2 took as long on the RTX 3060 as roughly 9 samples would (calculated, 25 frames), so on a one second clip it is
-less than 1 dB ahead. The gain has to come from long shots, where a view serves many frames.
+less than 1 dB ahead. On mirror 32 samples a frame, fewer than V2 spent on its views, gave 49.4 dB (V2 45.1), and 49.3 dB with motion blur (V2 45.5):
+where most frames need a view, plain Cycles is better. The gain has to come from long shots, where a view serves many frames.
 
 A film scene with 637,000 triangles (not in this repository), 360x640, 10 frames, 3 frames against 256 samples:
 
@@ -40,7 +41,8 @@ A film scene with 637,000 triangles (not in this repository), 360x640, 10 frames
 | Cycles, 24 samples, about the time V2 takes on this CPU | 38.5 dB | 2.20 |
 | Cycles, 64 samples | 41.1 dB | 1.75 |
 
-A lamp that flickers at random, walk, 25 frames: 4 views in two lamp groups, 8 renders, gave 45.3 dB against 47.8 dB for 64 samples.
+A lamp that flickers at random, walk, 25 frames: 4 views in two lamp groups, 8 renders, gave 45.3 dB against 49.2 dB for 64 samples.
+Plain Cycles with 24 samples takes about as long and reaches 47.4 dB, with the same flicker: V2 loses there.
 The other tables were made with 8 first rays. The new default has not been timed on a graphics card.
 
 ## First tour on the RTX 3060
@@ -74,6 +76,7 @@ views and that they agree about is missed.
 
 ## Next
 
+0. Decide per shot: few views per frame, V2; otherwise plain Cycles with the samples that fit the time.
 1. Finish `v2/bench/tour1.json` (only cost-chaos is left; finished jobs are skipped).
 2. Same scenes on the card at 1080p: V2, framethrift 1.0 and full renders against 1024 samples, at least 49 frames.
 3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.
