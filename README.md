@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
@@ -43,7 +43,7 @@ The cheaper the frame, the smaller the gain, because finding the reusable pixels
 - *Two full renders* compares two complete renders that differ only in their noise seed. It shows how much ordinary render noise alone changes the picture. The second scene stays below it: the light keeps moving there, and reused areas lag a little in brightness. Lower `--threshold` if that matters to you.
 - *Optical flow* is the usual shortcut (frames guessed from the images alone, here OpenCV DIS), given as many key frames as framethrift's path tracing budget would buy. RIFE was not tested.
 - Quality is measured only on frames that are not key frames. framethrift and the full render use the same noise seed, here and in the GPU table, so repaired pixels are compared with nearly the same samples. That flatters the PSNR, while *two full renders* have different noise. Read the two columns as a rough guide, not as a contest.
-- Seven more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x, hair 2.1x, smoke 1.2x, a flickering lamp and a torch 1.1x, a cloud of glowing particles 1.0x (nothing reused, every frame rendered in full).
+- Six more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x, hair 2.1x, a flickering lamp and a torch 1.1x, a cloud of glowing particles 1.0x (nothing reused, every frame rendered in full).
 
 We also use it on a short film of our own: vertical 720x1280, 12 samples, characters, depth of field, three shots of 13 frames on the same CPU. Those took 1.6x, 1.9x and 2.9x less time. Another shot, a hard cut followed by a running figure, gained nothing (1.0x, measured at 360x640 with a slightly older version).
 
@@ -100,12 +100,12 @@ Limits: needs the compiled library (without it, and with rolling shutter or simu
 | Interiors, slow or medium camera moves | Everything on screen moves or spins |
 | Expensive frames (many samples, slow light paths) | Frames that already render in about a second |
 | Few moving characters | Large mirrors, glass or water filling the picture |
-| | Smoke and fog that move: little gain, and fine wisps come out softer |
+| | Smoke, clouds and other volumes with structure: their area is always path traced, so a room full of smoke gains nothing |
 
 Not supported, and refused with a message: EEVEE, compositor nodes, the video sequencer, panoramic cameras, stereoscopy, burned-in metadata, and simulations that are not baked (frames are not rendered in order).
 Only the final image is written, no render passes. Render regions are ignored.
 
-Hair, volumes and real displacement are not in the visibility buffer; only the self-check protects them. In our tests it caught them, at the price of more path tracing. Simulation nodes are played once from the start before rendering.
+Hair, even fog and real displacement are not in the visibility buffer; only the self-check protects them. In our tests it caught them, at the price of more path tracing. Simulation nodes are played once from the start before rendering.
 
 **Known limit.** Small, faint changes that appear only between two key frames can be missed, such as the soft shadow of a small object that pops up for a few frames, or the glow at the edge of a spark. `--threshold 0.025` caught both in our tests, at the price of a few percent more path tracing.
 

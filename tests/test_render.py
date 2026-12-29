@@ -341,6 +341,47 @@ class Render(unittest.TestCase):
         cube("fog", (0, 2, 2), (8.5, 8.5, 5), m)
         self.check(reuse=False)
 
+    def smoke(self):
+        world()
+        m = bpy.data.materials.new("smoke")
+        m.use_nodes = True
+        n, l = m.node_tree.nodes, m.node_tree.links
+        n.remove(n["Principled BSDF"])
+        v, t, r = n.new("ShaderNodeVolumePrincipled"), n.new("ShaderNodeTexNoise"), n.new("ShaderNodeMapRange")
+        t.noise_dimensions = "4D"
+        t.inputs["Scale"].default_value = 3
+        r.inputs["From Min"].default_value, r.inputs["From Max"].default_value, r.inputs["To Max"].default_value = .45, .6, 6
+        l.new(t.outputs[0], r.inputs[0])
+        l.new(r.outputs[0], v.inputs["Density"])
+        l.new(v.outputs[0], n["Material Output"].inputs["Volume"])
+        for f, x in ((1, 0.), (LAST, .6)):
+            t.inputs["W"].default_value = x
+            t.inputs["W"].keyframe_insert("default_value", frame=f)
+        return cube("smoke", (.1, 1.2, 1.2), (.7, .7, 1.), m)
+
+    def test_smoke_is_never_reused(self):
+        self.smoke()
+        s = bpy.context.scene
+        for f in (1, 5, LAST):
+            s.frame_set(f)
+            F = ft.Frame(ft.Renderer(s, None), f)
+            seen = np.kron(ft.clouds(F, W, H), np.ones((ft.CELL, ft.CELL), bool))[:H, :W]
+            box = [k for k in F.geo.table if k[0] == "smoke"][0]
+            self.assertTrue(seen[F.obj == list(F.geo.table).index(box)].all())
+            self.assertLess(seen.mean(), .7)
+
+    def test_smoke(self):
+        self.smoke()
+        self.check()
+
+    def test_even_fog_is_not_smoke(self):
+        world()
+        o = self.smoke()
+        for k in list(o.data.materials[0].node_tree.nodes["Principled Volume"].inputs["Density"].links):
+            o.data.materials[0].node_tree.links.remove(k)
+        bpy.context.view_layer.update()
+        self.assertEqual(ft.Geometry().smoke, [])
+
     # ---- sizes and counts
 
     def size(self, w, h):

@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1 (2026-12-29)
+
+- Smoke, clouds and other volumes with structure are never reused. 1.0.0 smeared their fine detail: in a test scene its frames were further from the truth than a full render with an eighth of the samples. Such areas are now path traced in every frame, so smoke that fills the picture gains nothing.
+
 ## 1.0.0 (2026-12-29)
 
 - Motion blur is supported. Moving edges are exposed from the real geometry, not blurred afterwards.

@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
@@ -141,14 +141,36 @@ def sample(img, x, y):
 
 # ---------------------------------------------------------------- Blender side
 
+def smoky(owner):
+    """Does this material or world have a volume with structure in it? Even fog has no detail that could be lost."""
+    if owner is None or not getattr(owner, "node_tree", None):
+        return False
+    todo, seen = [k.from_node for n in owner.node_tree.nodes if n.type in ("OUTPUT_MATERIAL", "OUTPUT_WORLD") for k in n.inputs["Volume"].links], set()
+    while todo:
+        n = todo.pop()
+        if n.name in seen:
+            continue
+        seen.add(n.name)
+        if not any(q.type == "SHADER" for q in n.outputs) or n.type == "GROUP":
+            return True
+        todo += [k.from_node for q in n.inputs for k in q.links]
+    return False
+
+
 class Geometry:
     """World-space triangles of one frame, grouped by object instance."""
 
     def __init__(self):
         dg = bpy.context.evaluated_depsgraph_get()
         cache, parts, self.table, start = {}, [], {}, 0
+        thick, self.smoke = {}, []             # corners of the boxes around smoke
         for inst in dg.object_instances:
             ob = inst.object
+            if ob.name_full not in thick:
+                thick[ob.name_full] = ob.type == "VOLUME" or any(m.type == "FLUID" and m.fluid_type == "DOMAIN" and m.domain_settings.domain_type == "GAS" for m in ob.modifiers) \
+                    or any(smoky(q.material) for q in ob.material_slots)
+            if thick[ob.name_full] and ob.visible_camera and not ob.hide_render:
+                self.smoke.append(np.c_[np.array(ob.bound_box), np.ones(8)] @ np.array(inst.matrix_world).T)
             if ob.type not in GEOMETRY or not ob.visible_camera or ob.hide_render:
                 continue
             key = (ob.name_full, inst.parent.name_full if inst.is_instance and inst.parent else "",
@@ -639,6 +661,23 @@ def cells(mask, share):
     return m.reshape(h, CELL, w, CELL).mean((1, 3)) > share
 
 
+def clouds(F, W, H):
+    """Cells with smoke in front of them. What a pixel shows there is no point on a surface, so nothing can be reused."""
+    out = np.zeros((math.ceil(H / CELL), math.ceil(W / CELL)), bool)
+    if smoky(bpy.context.scene.world):
+        return ~out
+    for box in F.geo.smoke:
+        q = box @ F.M.T
+        if (q[:, 3] < 1e-4).any():
+            if (q[:, 3] >= 1e-4).any():        # around the camera or next to it
+                out[:] = True
+            continue
+        x, y = (q[:, 0] / q[:, 3] + 1) * W / 2 / CELL, (1 - q[:, 1] / q[:, 3]) * H / 2 / CELL
+        x0, x1, y0, y1 = (int(np.clip(k, 0, 1 << 20)) for k in (x.min() - 1, x.max() + 2, y.min() - 1, y.max() + 2))
+        out[y0:y1, x0:x1] = True
+    return out
+
+
 def judge(d, doubt, limit, enlarge):
     """Cells that the audit finds wrong. d: difference between the small render and the reused image."""
     wide = cells(enlarge(size(box_blur(d, 4))) > limit, .2)     # noise averages out over an area, wrong lighting does not
@@ -828,7 +867,7 @@ class Job:
             self.doubt(B)
         img, hole, moved = self.timed("visibility", self.combine, F, A, B)
         F.img = img[..., :4]
-        bad = cells(hole, .04) | cells(moved, .08)
+        bad = cells(hole, .04) | cells(moved, .08) | clouds(F, R.W, R.H)
         if a.audit:
             bad |= judge(self.compare(F), img[..., 4], a.threshold * .6, self.enlarge)
         return bad, float(opened(bad).mean())
