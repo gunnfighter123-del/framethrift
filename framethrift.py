@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
@@ -507,14 +507,16 @@ class Renderer:
         S, c = self.S, self.S.cycles
         if not self.others:
             self.others = [ob for ob in bpy.data.objects if ob not in self.specks and not ob.is_holdout]
-            self.usual = S.render.film_transparent, c.use_denoising, c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples
+            self.usual = S.render.film_transparent, c.use_denoising, c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples, c.samples
         self.layer, only = layer, layer == "specks"
         for ob in self.specks:
             ob.visible_camera = layer != "ground"
         for ob in self.others:
             ob.is_holdout = only
-        S.render.film_transparent, c.use_denoising, c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = \
-            (True, False, True, max(.02, self.usual[3]) if self.usual[2] else .02, 8) if only else self.usual      # empty pixels end early
+        # Empty pixels end early, so that the specks can have more samples in place of denoising, which smears them.
+        n = self.usual[-1]
+        S.render.film_transparent, c.use_denoising, c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples, c.samples = \
+            (True, False, True, .01, 8, max(n, min(4 * n, 1024))) if only else self.usual
         self.now = None
 
     def place(self, co):

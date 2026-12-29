@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.2.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.3.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
@@ -43,7 +43,7 @@ The cheaper the frame, the smaller the gain, because finding the reusable pixels
 - *Two full renders* compares two complete renders that differ only in their noise seed. It shows how much ordinary render noise alone changes the picture. The second scene stays below it: the light keeps moving there, and reused areas lag a little in brightness. Lower `--threshold` if that matters to you.
 - *Optical flow* is the usual shortcut (frames guessed from the images alone, here OpenCV DIS), given as many key frames as framethrift's path tracing budget would buy. RIFE was not tested.
 - Quality is measured only on frames that are not key frames. framethrift and the full render use the same noise seed, here and in the GPU table, so repaired pixels are compared with nearly the same samples. That flatters the PSNR, while *two full renders* have different noise. Read the two columns as a rough guide, not as a contest.
-- Six more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x (2.4x with 1.1), hair 2.1x, a flickering lamp and a torch 1.1x, a cloud of 160 glowing and dusty particles 1.0x, which became 2.7x with 1.2 (see step 6 below).
+- Six more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x (2.4x with 1.1), hair 2.1x, a flickering lamp and a torch 1.1x, a cloud of 160 glowing and dusty particles 1.0x, which became 2.6x with 1.3 (see step 6 below).
 
 We also use it on a short film of our own: vertical 720x1280, 12 samples, characters, depth of field, three shots of 13 frames on the same CPU. Those took 1.6x, 1.9x and 2.9x less time. Another shot, a hard cut followed by a running figure, gained nothing (1.0x, measured at 360x640 with a slightly older version).
 
@@ -52,16 +52,16 @@ We also use it on a short film of our own: vertical 720x1280, 12 samples, charac
 | 480x270, 64 samples, denoised, CPU | framethrift | Fewer samples, same time | All 64 samples |
 |---|---|---|---|
 | Television showing static | **50.0 dB** | 47.1 dB | 50.9 dB |
-| 160 floating sparks and dust motes | **41.7 dB** | 39.6 dB | 42.6 dB |
+| 160 floating sparks and dust motes | **44.1 dB** | 39.7 dB | 42.6 dB |
 | Still room | **46.6 dB** | 46.0 dB | 47.9 dB |
 | Mirror | 43.8 dB | 43.6 dB | 44.9 dB |
 | Glass | 43.6 dB | 43.5 dB | 44.7 dB |
 | Hair | 46.4 dB | 46.8 dB | 48.5 dB |
 | Flickering lamp and a torch | 47.8 dB | **48.6 dB** | 48.8 dB |
 
-One run and six frames per scene; differences below about 0.4 dB mean nothing here. So: clearly better in three scenes, a tie in three, worse under flickering light. Measured with 1.1, the still room and the particles with 1.2. In the mirror scene framethrift left far fewer visible blotches (0.09% of 8x8 blocks against 0.63%). In the tie scenes the picture with fewer samples flickered slightly less from frame to frame. The program was tuned on the still room, glass, hair and particles; the other three were only measured. For hair, `--threshold 0.035` brought the result level (47.0 against 47.0 dB) at 2.0x instead of 2.2x. Dithering was off on both sides.
+One run and six frames per scene; differences below about 0.4 dB mean nothing here. So: clearly better in three scenes, a tie in three, worse under flickering light. Measured with 1.1, the still room with 1.2, the particles with 1.3. In the mirror scene framethrift left far fewer visible blotches (0.09% of 8x8 blocks against 0.63%). In the tie scenes the picture with fewer samples flickered slightly less from frame to frame. The program was tuned on the still room, glass, hair and particles; the other three were only measured. For hair, `--threshold 0.035` brought the result level (47.0 against 47.0 dB) at 2.0x instead of 2.2x. Dithering was off on both sides.
 
-The particle result does not hold everywhere. In a second particle scene, made by another tester, 400 reflecting snowflakes in a night street with a fast camera and depth of field, framethrift took 146 s instead of 222 s, but a full render with fewer samples was closer to the truth in the same time (40.2 against 38.1 dB). Most of the error sat on the flakes, which are not denoised.
+The particle result depends on the scene. In a second one, built by another tester, with 400 reflecting snowflakes in a night street, a fast camera and depth of field, framethrift took 148 s instead of 192 s (1.3x), and a full render with fewer samples was just as good in the same time (40.3 dB each).
 
 With few samples the balance is better. Three shots of our own film, 720x1280, 12 samples, one run each, four frames per shot, measured with 1.0.1 against an independent 128-sample render:
 
@@ -86,7 +86,7 @@ We have not made these comparisons on a GPU.
 4. **Repair.** Rejected cells are usually scattered all over the picture, and one render call per spot would be slow. So framethrift puts a black sheet with holes in front of the lens. A camera ray that hits the sheet ends there and costs next to nothing; the holes are path traced at full quality. One render call, however scattered the holes are. The sheet is invisible to every other ray, and with depth of field it is placed where it is still sharp.
 5. **Knowing when to stop.** If more than half of a frame needs path tracing, or if checking and repairing would take longer than rendering, the frame is rendered in full and becomes a new key frame. If that keeps happening, the tool renders plain full frames for a while before it tries again.
 
-6. **Dust, sparks, snow.** Objects that are many, small and moving are recognised before the first frame. They are left out of the picture, but still light it and cast shadows, and are then rendered alone for every frame, cut out by whatever stands in front of them, and laid over. Empty pixels cost next to nothing. These specks are not denoised. This is not done when the scene contains fog or smoke, or when the specks are made of glass.
+6. **Dust, sparks, snow.** Objects that are many, small and moving are recognised before the first frame. They are left out of the picture, but still light it and cast shadows, and are then rendered alone for every frame, cut out by whatever stands in front of them, and laid over. Empty pixels cost next to nothing. These specks are not denoised but get four times the samples, which is why the particle scene above beats a full render. This is not done when the scene contains fog or smoke, or when the specks are made of glass.
 
 ## Motion blur
 
