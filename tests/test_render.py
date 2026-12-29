@@ -341,6 +341,81 @@ class Render(unittest.TestCase):
         cube("fog", (0, 2, 2), (8.5, 8.5, 5), m)
         self.check(reuse=False)
 
+    # ---- sizes and counts
+
+    def size(self, w, h):
+        s = world()
+        s.render.resolution_x, s.render.resolution_y = w, h
+        self.check(reuse=False, limit=25)                # at this size one block is a large part of the picture
+
+    def test_tiny_frame(self):
+        self.size(17, 11)
+
+    def test_one_row(self):
+        self.size(160, 8)
+
+    def test_one_column(self):
+        self.size(8, 96)
+
+    def copies(self, n):
+        """n linked copies of a small box on the floor, some of them moving."""
+        world()
+        first = cube("copy", (0, 0, -9), (.05, .05, .1), material("copy", (.8, .6, .2)))
+        side = math.ceil(math.sqrt(n))
+        for i in range(n):
+            o = link(bpy.data.objects.new(f"copy{i}", first.data))
+            o.location = (-2 + 4 * (i % side) / side, 1.2 + 3.5 * (i // side) / side, .05)
+            if i % 50 == 0:
+                key(o, "location", tuple(o.location), (o.location.x + .3, o.location.y, .5))
+
+    def test_thousands_of_copies(self):
+        self.copies(4000)
+        self.check(reuse=False)
+
+    def number_of_objects(self, *options):
+        """Boxes appear and vanish between the key frames, others exist only in one of them."""
+        world()
+        m = material("pop", (.8, .7, .1))
+        for i in range(8):
+            o = cube(f"pop{i}", (-1.4 + .4 * i, 2.2, 1 + .15 * (i % 3)), (.25, .25, .25), m)
+            for f, hidden in ((1, i % 3 == 0), (2 + i % 6, i % 3 != 0), (7, i % 2 == 0)):
+                o.hide_render = o.hide_viewport = hidden
+                o.keyframe_insert("hide_render", frame=f)
+                if i % 2:
+                    o.keyframe_insert("hide_viewport", frame=f)      # every other one only in the render
+                else:
+                    o.hide_viewport = False
+        self.check(reuse=False, options=options)
+
+    def test_number_of_objects_changes(self):
+        self.number_of_objects("--threshold", ".025")
+
+    @unittest.expectedFailure
+    def test_known_limit_small_faint_shadow(self):
+        """With the default threshold the soft shadow of a box that is there for a few frames only is missed (see README)."""
+        self.number_of_objects()
+
+    def test_mesh_whose_vertex_order_changes(self):
+        """The same number of triangles, but in another order each frame, as remeshed or imported caches give."""
+        world()
+        o = plane("sheet", (0, 2.4, 1.3), (1.4, 1.2), material("sheet", (.1, .2, .1), (.9, .85, .8), 6), 12)
+        me = o.data
+        meshes = []
+        rng = np.random.default_rng(4)
+        v = [tuple(q.co) for q in me.vertices]
+        f = [tuple(p.vertices) for p in me.polygons]
+        for i in range(LAST + 1):
+            r = rng.permutation(len(f))
+            n = bpy.data.meshes.new(f"sheet{i}")
+            n.from_pydata(v, [], [f[j] for j in r])
+            n.materials.append(me.materials[0])
+            n.use_fake_user = True
+        # by name: the scene is saved and loaded between the two renders
+        def swap(scene, *_):
+            bpy.data.objects["sheet"].data = bpy.data.meshes[f"sheet{min(scene.frame_current, LAST)}"]
+        bpy.app.handlers.frame_change_pre.append(swap)
+        self.check(reuse=False)
+
     # ---- changes that neither key frame knows
 
     def test_resume_after_an_interruption(self):

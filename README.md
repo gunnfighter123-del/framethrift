@@ -58,7 +58,9 @@ We also use it on a short film of our own: vertical 720x1280, 12 samples, charac
 Not supported, and refused with a message: EEVEE, motion blur, compositor nodes, the video sequencer, panoramic cameras, stereoscopy, burned-in metadata, and simulations that are not baked (frames are not rendered in order).
 Only the final image is written, no render passes. Render regions are ignored.
 
-Hair, volumes and real displacement are not in the visibility buffer; only the self-check protects them. In our tests it caught them, at the price of more path tracing. Simulation nodes are not checked: bake them yourself.
+Hair, volumes and real displacement are not in the visibility buffer; only the self-check protects them. In our tests it caught them, at the price of more path tracing. Simulation nodes are played once from the start before rendering.
+
+**Known limit.** Small, faint changes that appear only between two key frames can be missed, such as the soft shadow of a small object that pops up for a few frames, or the glow at the edge of a spark. `--threshold 0.025` caught both in our tests, at the price of a few percent more path tracing.
 
 ## Options
 
@@ -80,6 +82,14 @@ Scenes that are animated by a script instead of keyframes pass a function that s
 import framethrift
 framethrift.main(["--out", "frames", "--start", "1", "--end", "48"], seek=lambda frame: my_scene.pose(frame / 24))
 ```
+
+## Tests
+
+```
+python -m unittest discover tests        # needs pip install bpy; about two minutes
+```
+
+`tests/test_core.py` checks the arithmetic, including that the C code and the numpy code agree. `tests/test_render.py` renders 34 small scenes both ways and compares every frame: shadows, a one-frame flash, glass, fog, depth of field, orthographic and shifted cameras, cuts, instances, simulations, resuming.
 
 ## The compiled part
 

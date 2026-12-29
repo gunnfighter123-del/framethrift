@@ -1,0 +1,17 @@
+schema_version = "1.0.0"
+id = "framethrift"
+version = "1.0.0"
+name = "framethrift"
+tagline = "Faster Cycles animations by reusing pixels between frames"
+maintainer = "gunnfighter123-del"
+type = "add-on"
+website = "https://github.com/gunnfighter123-del/framethrift"
+tags = ["Render", "Animation"]
+blender_version_min = "4.5.0"
+license = ["SPDX:GPL-2.0-or-later"]
+
+[permissions]
+files = "Write frames and a scene copy to the output folder"
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "/.git/", "/*.zip"]
