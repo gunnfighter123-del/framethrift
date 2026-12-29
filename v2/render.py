@@ -421,7 +421,32 @@ def plan_whole(E, C, clock, film, a, pick, big, gain, lamps):
             if e > 2 * a.differ and len(slot) < n:
                 keep(m)
                 todo += [(p, m), (m, q)]
+    # how long the lens rays take at full size: they do not depend on how fine the views are
+    lens, order = [], list(slot)
+    for f in [film.frames[len(film.frames) // 2]] + film.frames[1::max(len(film.frames) // 4, 1)][:3]:
+        if film.table:
+            E.pose(film.poses[f][0])
+        engine.wp.synchronize()
+        t = time.perf_counter()
+        E.frame(V, film.cams[f], order, f, a.first, a.most, a.limit, shutter=film.open.get(f))
+        E.shown().copy()
+        lens.append(time.perf_counter() - t)
+    a.lens = float(np.mean(lens[1:]))                          # the first one may compile or upload
     return {f: None for f in sorted(slot)}, log, seconds
+
+
+def samples_for(work, big, a, C, clock, F, film):
+    """Samples a frame of plain Cycles that take as long as V2 will, from this shot's own timings on this machine."""
+    if not hasattr(C, "timing"):                               # once per film
+        t = []
+        clock("frame_set", film.seek, F[len(F) // 2])
+        for n in (1, 1, 9):
+            q = time.perf_counter(); C.plain(clock, n); t.append(time.perf_counter() - q)
+        each = max((t[2] - t[1]) / 8, 1e-6)
+        C.timing = max(t[1] - each, 0), each
+    fixed, each = C.timing
+    view = fixed * a.scale ** 2 + (a.samples or a.full_samples) * each       # a view has as many rays as a frame with full_samples
+    return (price(work, big, a) * view / len(F) + a.lens - fixed) / each
 
 
 def tile_mean(x, grid):
@@ -604,7 +629,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
     if planned:
         work, log, probes = clock("plan", *((plan, E, C, clock, film, a, pick, big, gain) if a.partial else (plan_whole, E, C, clock, film, a, pick, big, gain, lamps)))
         # what V2 is going to cost, as samples per frame of a plain render that takes as long
-        same = price(work, big, a) * (a.samples or a.full_samples) / len(F)
+        same = price(work, big, a) * (a.samples or a.full_samples) / len(F) if a.partial else samples_for(work, big, a, C, clock, F, film)
         print(f"framethrift V2: {len(work)} views for {len(F)} frames, the price of {price(work, big, a):.1f} whole ones or of {same:.0f} samples in every frame", flush=True)
         if a.method == "cycles" or a.method == "auto" and same > a.turn:
             n = max(1, round(same))
@@ -706,7 +731,7 @@ def main(argv=None, seek=None):
     p.add_argument("--partial", action=argparse.BooleanOptionalAction, default=False, help="experiment, no gain so far: views between the first ones render only what changed")
     p.add_argument("--wrong", type=float, default=.02, help="partial views: distance from the check render above which a tile is rendered again; about .01 is noise")
     p.add_argument("--method", choices=("auto", "v2", "cycles"), default="auto", help="auto: per shot, plain Cycles where V2 would have to path trace too much")
-    p.add_argument("--turn", type=float, default=14., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
+    p.add_argument("--turn", type=float, default=15., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
     p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
     p.add_argument("--probe", type=int, default=6, help="partial views: how much smaller than a view the check render is")
     p.add_argument("--call", type=float, default=.08, help="partial views: fixed price of one more call of Cycles, in full views")

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """V2 against plain Cycles in the same time on a scene that a script builds, on the graphics card. One job per process, so that a tour can stop between jobs:
-blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
+blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, auto, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
 Files: OUT/SCENE/MODE-RUN/0001.bmp or .npy and OUT/SCENE/MODE-RUN.json. PACKAGE holds mekan.py, plan.json and tarif/SCENE.json."""
 import json, os, sys, time
 import bpy, numpy as np
@@ -52,10 +52,10 @@ if mode == "compare":
     json.dump(res, open(f"{W}/compare.json", "w"), indent=1); sys.exit()
 
 S, seek = setup()
-if mode == "v2":
+if mode in ("v2", "auto"):
     sys.path[:0] = [REPO, REPO + "/v2"]; import render
     render.T0 = time.time()
-    render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", "v2"], seek)
+    render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", mode], seek)
     sys.exit()
 os.makedirs(name, exist_ok=True); im = S.render.image_settings; im.file_format, im.color_mode, im.color_depth = "BMP", "RGB", "8"   # uncompressed like the raw frames of V2
 
