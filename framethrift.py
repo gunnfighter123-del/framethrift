@@ -377,7 +377,13 @@ class Renderer:
             r.use_border = True
             r.border_min_x, r.border_max_x = xs[0] * CELL / self.W, min(1, (xs[-1] + 1) * CELL / self.W)
             r.border_min_y, r.border_max_y = max(0, 1 - (ys[-1] + 1) * CELL / self.H), 1 - ys[0] * CELL / self.H
+        c = self.S.cycles
+        old = c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples
+        if self.S.cycles.device == "GPU" and cells.mean() < .2:
+            # adaptive sampling drops the black pixels after a sample or two; with this threshold the others get all of theirs
+            c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = True, 1e-5, 1
         px = self._run(self.S)
+        c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = old
         r.use_border = False
         bpy.data.objects.remove(ob)
         bpy.data.meshes.remove(me)
