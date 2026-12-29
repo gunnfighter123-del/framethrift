@@ -85,6 +85,23 @@ Also changed: the scene is read in one pass (637,000 triangles, 10 frames: 6.05 
 views kept with `--views` carry a fingerprint of the scene (12 frames of walk: 39.0 s cold, 12.0 s warm, same pictures; a changed roughness
 renders again), and 8 instead of 16 candidates (mirror: .17 s against .66 s, as many views, no more left unseen).
 
+## Film scenes on the RTX 3060
+
+1080x1920, 49 consecutive frames a shot, settings of 64 samples, 6 reference frames of 512 samples, no LPIPS, nobody looked at the pictures yet. not, iki and masa:
+means of three seeds; kart and eller: one run. Total times of the two methods differ by 3.5% at most. The scenes are not in this repository.
+
+| Scene | Seconds a frame | V2 | Plain Cycles, same time | Flicker V2 / Cycles |
+|---|---|---|---|---|
+| not | 1.17 | 43.80 dB | 38.55 dB, 6 samples | 0.86 / 1.76 |
+| iki | 2.15 | 38.81 dB | 36.58 dB, 12 to 13 | 1.83 / 2.58 |
+| masa | 2.16 | 41.49 dB | 39.72 dB, 11 | 1.51 / 2.00 |
+| kart | 3.93 | 44.47 dB | 45.08 dB, 26 | 0.76 / 0.89 |
+| eller | 3.01 | 39.33 dB | 40.70 dB, 18 | 1.50 / 1.78 |
+
+Of 2.5 s a frame on average, views take 1.66 (9 s each), stepping and reading the scene script .40, lens rays .37 (59 ms on walk, 562 ms on masa).
+Even with free views a frame would take .8 s. The price in the table above missed eller, because it left the lens rays out. `--method auto` now
+times the lens rays and a sample of plain Cycles in the shot itself; `--turn` is 15, chosen after these results, so not yet tested.
+
 ## First tour on the RTX 3060
 
 1920x1080, Blender 4.5.10, OptiX, 15 values per line unless noted, medians in seconds. At commit 761f138, before subdivision levels were matched.

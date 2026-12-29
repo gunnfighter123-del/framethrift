@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """V2 against plain Cycles in the same time on a scene that a script builds, on the graphics card. One job per process, so that a tour can stop between jobs:
-blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, auto, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
+blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), auto, plainq, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
 Files: OUT/SCENE/MODE-RUN/0001.bmp or .npy and OUT/SCENE/MODE-RUN.json. PACKAGE holds mekan.py, plan.json and tarif/SCENE.json."""
 import json, os, sys, time
 import bpy, numpy as np
@@ -44,7 +44,7 @@ def ssim(x, y, n=8):
 if mode == "compare":
     R = f"{W}/ref-0"; F = sorted(int(p[:4]) for p in os.listdir(R)); refs = {f: read(R, f) for f in F}; res = {}
     for d in sorted(os.listdir(W)):
-        if not os.path.isdir(f"{W}/{d}") or d == "ref-0" or not all(os.path.exists(f"{W}/{d}/{f:04d}{q}") for f in F for q in [".npy" if d.startswith("v2") else ".bmp"]):
+        if not os.path.isdir(f"{W}/{d}") or d == "ref-0" or not all(os.path.exists(f"{W}/{d}/{f:04d}{q}") for f in F for q in [".npy" if d[0] in "va" else ".bmp"]):
             continue
         X = {f: read(f"{W}/{d}", f) for f in F}; e = {f: X[f] - refs[f] for f in F}; db = [float(10 * np.log10(65025 / np.mean(e[f] ** 2))) for f in F]
         res[d] = dict(psnr=float(np.mean(db)), worst=min(db), ssim=float(np.mean([ssim(X[f], refs[f]) for f in F])), flicker=float(np.mean([np.abs(e[f + 1] - e[f]).mean() for f in F if f + 1 in e])), bias=float(np.mean([e[f].mean() for f in F])))
@@ -52,10 +52,11 @@ if mode == "compare":
     json.dump(res, open(f"{W}/compare.json", "w"), indent=1); sys.exit()
 
 S, seek = setup()
-if mode in ("v2", "auto"):
+if mode in ("v2", "auto", "v2q"):
     sys.path[:0] = [REPO, REPO + "/v2"]; import render
     render.T0 = time.time()
-    render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", mode], seek)
+    render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", "auto" if mode == "auto" else "v2"]
+                + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else []), seek)
     sys.exit()
 os.makedirs(name, exist_ok=True); im = S.render.image_settings; im.file_format, im.color_mode, im.color_depth = "BMP", "RGB", "8"   # uncompressed like the raw frames of V2
 
@@ -68,8 +69,8 @@ def one(f, spp, path):
 if mode == "ref":
     n = b - a; T = [one(f, REF, f"{name}/{f:04d}.bmp") for f in sorted({a + round(n * x) + d for x in (.2, .5, .8) for d in (0, 1)})]
     json.dump(dict(samples=REF, frames=T), open(name + ".json", "w"))
-else:   # samples a frame that take as long as the median V2 run
-    runs = sorted(json.load(open(f"{W}/{p}"))["total"] for p in os.listdir(W) if p.startswith("v2-") and p.endswith(".json")); goal = runs[len(runs) // 2] / (b - a + 1); tmp = f"{W}/try.bmp"
+else:   # samples a frame that take as long as the median V2 run; plainq: as the quick settings
+    runs = sorted(json.load(open(f"{W}/{p}"))["total"] for p in os.listdir(W) if p.startswith("v2q-" if mode == "plainq" else "v2-") and p.endswith(".json")); goal = runs[len(runs) // 2] / (b - a + 1); tmp = f"{W}/try.bmp"
     one(a, 4, tmp); t4, t24 = (sorted(one(f, n, tmp) for f in (a + 1, (a + b) // 2, b - 1))[1] for n in (4, 24))
     spp = max(1, round(4 + (goal - t4) * 20 / (t24 - t4))); T = [one(f, spp, f"{name}/{f:04d}.bmp") for f in range(a, b + 1)]
     json.dump(dict(goal=goal, spp=spp, total=sum(T), t4=t4, t24=t24, frames=T), open(name + ".json", "w")); print("PLAIN", spp, sum(T), goal * (b - a + 1), flush=True)
