@@ -10,7 +10,6 @@ TR = {
     "Output": "Çıktı",
     "Tolerance": "Hata Payı",
     "Key Interval": "Ana Kare Arası",
-    "Turn Off Motion Blur": "Hareket Bulanıklığını Kapat",
     "Turn Off Compositing": "Compositor'ı Kapat",
     "Turn Off Sequencer": "Video Düzenleyiciyi Kapat",
     "Turn Off Burned-In Text": "Resme Yazılan Bilgiyi Kapat",
@@ -53,8 +52,6 @@ TR = {
     "This scene is not rendered with Cycles. framethrift only speeds up Cycles": "Bu sahne Cycles ile çizilmiyor. framethrift yalnızca Cycles'ı hızlandırır",
     "The scene has no camera": "Sahnede kamera yok",
     "Only perspective and orthographic cameras are supported": "Yalnız perspektif ve ortografik kameralar destekleniyor",
-    "Motion blur is not supported. The frames would come out sharp, so nothing is rendered":
-        "Hareket bulanıklığı desteklenmiyor. Kareler net çıkacağı için çizim başlatılmıyor",
     "Compositor nodes are not supported. Turn them off here and apply them to the finished frames":
         "Compositor düğümleri desteklenmiyor. Burada kapat, sonra biten karelere uygula",
     "The Video Sequencer has strips, so Blender would render those instead of the scene":

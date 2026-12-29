@@ -8,7 +8,7 @@ Renders the animation of the open scene with framethrift, from a panel. No comma
 
 Needs Blender 4.5 or newer.
 
-1. Download [framethrift-1.0.0-rc2.zip](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0-rc2.zip). Do not unpack it.
+1. Download [framethrift-1.0.0.zip](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0.zip). Do not unpack it.
 2. In Blender: *Edit > Preferences > Add-ons*, the small arrow at the top right, *Install from Disk...*, pick the zip.
    Dragging the zip into the Blender window works as well.
 3. The panel is in the *Render* tab of the properties, and in the sidebar of the 3D view (press **N**), tab *framethrift*.
@@ -30,19 +30,20 @@ Closing Blender stops the render. The add-on never overwrites images it did not 
 ## What it refuses
 
 The panel explains the problem, and has a button to change the setting where there is one:
-other render engines, motion blur, compositor nodes, video sequencer strips, burned-in metadata, stereoscopy,
+other render engines, compositor nodes, video sequencer strips, burned-in metadata, stereoscopy,
 panoramic and other special cameras, a missing camera, unbaked physics, physics baked to a disk cache.
 
 It warns, but renders, with: render regions, frame step, Freestyle, output formats other than 8-bit PNG.
 
 ## Tested
 
-On Linux: Blender 5.3.1 with mouse clicks in the real window, Blender 5.1.1 and 4.5.3 without a window. CPU only.
+On Linux: Blender 5.3.1 with mouse clicks in the real window, Blender 5.1.1 and 4.5.3 without a window,
+each also with motion blur. CPU only.
 Not tested yet: Windows, macOS, rendering on a GPU. The interface is in English and Turkish.
 
 ## For developers
 
-`framethrift/core/` holds unmodified copies of `framethrift.py` and `native/`. Update them with `build.sh`, which also builds the zip.
+`framethrift/core/` holds unmodified copies of `framethrift.py`, `motionblur.py` and `native/`. Update them with `build.sh`, which also builds the zip.
 
     ./build.sh ../path/to/framethrift /path/to/blender
     python3 tests/test_job.py                                    # no Blender needed

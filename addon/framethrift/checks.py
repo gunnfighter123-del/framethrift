@@ -7,7 +7,6 @@ from bpy.app.translations import pgettext_rpt as _
 Issue = collections.namedtuple("Issue", "stop text fix")      # fix: key into FIXES or ""
 
 
-def _motion_blur(s): s.render.use_motion_blur = False
 def _compositor(s): s.render.use_compositing = False
 def _sequencer(s): s.render.use_sequencer = False
 def _stamp(s): s.render.use_stamp = False
@@ -16,7 +15,6 @@ def _cycles(s): s.render.engine = "CYCLES"
 
 
 FIXES = {
-    "motion_blur": ("Turn Off Motion Blur", _motion_blur),
     "compositor": ("Turn Off Compositing", _compositor),
     "sequencer": ("Turn Off Sequencer", _sequencer),
     "stamp": ("Turn Off Burned-In Text", _stamp),
@@ -84,8 +82,6 @@ def check(s):
         stop(_("The scene has no camera"))
     if any(c.type != "CAMERA" or c.data.type not in {"PERSP", "ORTHO"} for c in _cameras(s)):
         stop(_("Only perspective and orthographic cameras are supported"))
-    if r.use_motion_blur:
-        stop(_("Motion blur is not supported. The frames would come out sharp, so nothing is rendered"), "motion_blur")
     if r.use_compositing and _composites(s):
         stop(_("Compositor nodes are not supported. Turn them off here and apply them to the finished frames"), "compositor")
     if r.use_sequencer and _strips(s):

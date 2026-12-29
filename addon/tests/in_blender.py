@@ -12,7 +12,7 @@ def fixable(name, prepare):
     prepare(); assert (True, name) in texts(), (name, texts()); assert refused(), name
     bpy.ops.framethrift.fix(what=name); assert not any(t[0] for t in texts()), (name, texts())
 def t_clean(): assert texts() == [], texts()
-def t_motion_blur(): fixable("motion_blur", lambda: setattr(r, "use_motion_blur", True))
+def t_motion_blur(): r.use_motion_blur = True; assert texts() == [], texts(); r.use_motion_blur = False
 def t_engine(): fixable("cycles", lambda: setattr(r, "engine", "BLENDER_WORKBENCH"))
 def t_stamp(): fixable("stamp", lambda: setattr(r, "use_stamp", True))
 def t_multiview(): fixable("multiview", lambda: setattr(r, "use_multiview", True))

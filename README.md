@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0-rc2.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 **This is a release candidate of 1.0.** It passes its tests; a few large scenes are still being tried.
 
@@ -73,10 +73,11 @@ Same setup as the CPU table above, shutter 0.5. Speed is the tool's own estimate
 | Fast camera turn | 105 s | **2.9x** | 17% | 48.9 dB (worst 46.7) | 47.7 dB |
 | Camera walks through a still room | 94 s | **3.1x** | 15% | 50.9 dB (worst 47.4) | 47.6 dB |
 | Twisting character, mirror, swinging lamp | 165 s | **1.7x** | 30% | 48.5 dB (worst 41.4) | 50.3 dB |
+| Worst case: nine spinning objects, glass, lightning | 406 s | **1.1x** | 77% | worst 40.6 dB | 39.4 dB |
 
 Quality is measured on every third frame, with the same noise seed for framethrift and the full render. Two cheaper ways, on the first two scenes: Blender's Vector Blur node on a sharp full render reached 48.0 and 46.1 dB (worst 44.8 and 43.1), and full renders with motion blur and so few samples that they take as long as framethrift reached 46.9 and 46.2 dB.
 
-Limits: needs the compiled library (without it, and with rolling shutter or simulation nodes, every frame is rendered in full). Not available together with a `seek` function. A streak left by something only a pixel or two wide and much brighter than white can come out up to a pixel too narrow. Not measured on a GPU yet.
+Limits: needs the compiled library (without it, and with rolling shutter or simulation nodes, every frame is rendered in full). Not available together with a `seek` function. A streak left by something only a pixel or two wide and much brighter than white can come out up to a pixel too narrow. The speed estimate in `report.json` is rougher with motion blur, because the key frames it is based on are sharp. Not measured on a GPU yet.
 
 ## When it helps, and when it does not
 
