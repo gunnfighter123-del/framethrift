@@ -100,7 +100,7 @@ means of three seeds; kart and eller: one run. Total times of the two methods di
 
 Of 2.5 s a frame on average, views take 1.66 (9 s each), stepping and reading the scene script .40, lens rays .37 (59 ms on walk, 562 ms on masa).
 Even with free views a frame would take .8 s. The price in the table above missed eller, because it left the lens rays out. `--method auto` now
-times the lens rays and a sample of plain Cycles in the shot itself; `--turn` is 15, chosen after these results, so not yet tested.
+times the lens rays and a sample of plain Cycles in the shot itself; `--turn` was then 15, chosen after these results.
 
 ### Second and third tour, 1080x1920
 
@@ -111,7 +111,8 @@ times the lens rays and a sample of plain Cycles in the shot itself; `--turn` is
 | uc | 2.95 | 41.22 dB | 42.25 dB, 18 | 1.21 / 1.52 |
 
 One run each. With these V2 is better in five of eight shots at the same time, in a sixth (kart) it is .6 dB behind; it flickers less in all eight.
-donus did not finish with V2 in 900 s (`auto` gave it to plain Cycles: 491 s).
+donus did not finish with V2 in 900 s. The search tree was built while objects that appear later were shrunk to a point; built with them unfolded it takes 427 s:
+38.59 dB against 39.53 dB for plain Cycles in the same time (68 samples), and here V2 flickers more, 2.10 / 1.89.
 
 Looking at the pictures showed black patches in the corners of uc and eller, where no view had seen the surface. They are now rendered by plain Cycles in
 small boxes: gone on the card, uc 42.53 dB, eller 39.60 dB, but uc takes 173 s instead of 144 and eller 205 instead of 147 s, so neither beats plain Cycles
@@ -121,7 +122,8 @@ Fewer samples in the views (`--samples 24 --first 8 --most 16 --limit .004`) are
 at the same quality.
 
 `--method auto` against its own other branch (`--method cycles`, which has also paid for reading and planning): uc 42.53 V2 / 40.95 Cycles (173 s / 133 s),
-eller 39.60 / 39.08 (205 s / 143 s), kart 44.58 / 43.83 (196 s / 197 s, and auto chose Cycles). So the threshold is still not right.
+eller 39.60 / 39.08 (205 s / 143 s), kart 44.58 / 43.83 (196 s / 197 s, and auto chose Cycles). That branch read all
+frames before it decided. It now reads a third, gets 1.25 times the samples (what V2 really took), and `--turn` is 10, which fits the nine shots it was set on.
 
 ## First tour on the RTX 3060
 

@@ -96,10 +96,10 @@ class Clock(dict):
 
 
 class Film:
-    """Everything Blender knows about the shot, read in one pass over the frames."""
+    """Everything Blender knows about the shot. A third of the frames is read first, enough to choose the method; more() reads the rest."""
 
     def __init__(self, S, frames, hook=None):
-        self.S, self.frames, self.hook, self.changed, self.lit = S, frames, hook, set(), set()
+        self.S, self.all, self.frames, self.hook, self.changed, self.heard_lit = S, frames, [], hook, set(), set()
         self.ids, self.lamps = {}, {o.name_full: o.data.name_full for o in S.objects if o.type == "LIGHT"}
         dg = bpy.context.evaluated_depsgraph_get()
 
@@ -109,22 +109,33 @@ class Film:
                 if isinstance(i, bpy.types.Object) and (u.is_updated_transform or u.is_updated_geometry) and i.type in ft.GEOMETRY | {"EMPTY", "ARMATURE"}:
                     self.changed.add(i.original.name_full)
                 elif isinstance(i, bpy.types.Light) or isinstance(i, bpy.types.Object) and i.type == "LIGHT" or isinstance(i, (bpy.types.Material, bpy.types.World)):
-                    self.lit.add(i.original.name_full)
+                    self.heard_lit.add(i.original.name_full)
         self.seek(frames[0])
         self.first = first = ft.Geometry()
         self.corners, self.follow, self.known, self.extra = {}, set(), -1, set()
-        heard = bpy.app.handlers.depsgraph_update_post if hook else bpy.app.handlers.frame_change_post
-        heard.append(note)
-        self.expo = {}
-        self.cams, self.open, r = {}, {}, S.render             # open: cameras and moving triangles through the shutter
+        self.expo, self.cams, self.there, self.shut, self.state, self.note, self.steady = {}, {}, {}, {}, {}, note, set()
+        self.blur = S.render.use_motion_blur
+        self.look_at(frames if len(frames) < 24 else sorted({*frames[::3], frames[-1]}))
+
+    def more(self):
+        """Reads the frames left out so far. True if there were any."""
+        left = [f for f in self.all if f not in self.cams]
+        if left:
+            self.look_at(left)
+        return bool(left)
+
+    def look_at(self, frames):
+        S, r, first, there, shut, state = self.S, self.S.render, self.first, self.there, self.shut, self.state
+        was, r.use_motion_blur = r.use_motion_blur, self.blur
+        heard = bpy.app.handlers.depsgraph_update_post if self.hook else bpy.app.handlers.frame_change_post
+        heard.append(self.note)
         half = r.motion_blur_shutter / 2 if r.use_motion_blur else 0
         mid = dict(CENTER=0, START=half, END=-half)[r.motion_blur_position]
-        there, shut, state = {}, {}, {}
         for f in frames:
             self.seek(f)
             self.cams[f] = self.camera()
             there[f] = self.away()
-            for n in self.lit:
+            for n in self.heard_lit:
                 state.setdefault(n, {})[f] = self.look(n)
             self.expo[f] = S.view_settings.exposure
             if half:
@@ -132,8 +143,10 @@ class Film:
                 for t in (f + mid - half, f + mid, f + mid + half):
                     self.seek(t)
                     shut[f].append((self.camera(), self.away()))
-        heard.remove(note)
-        self.lit = {n for n in self.lit if len(state.get(n, {})) < 2 or len(set(state[n].values())) > 1}
+        heard.remove(self.note)
+        r.use_motion_blur = was
+        frames = self.frames = sorted(self.cams)
+        self.lit = {n for n in self.heard_lit - self.steady if len(state.get(n, {})) < 2 or len(set(state[n].values())) > 1}
         self.levels = []                                       # frames x numbers, of everything but where a lamp is
         flat = lambda v: [y for x in v for y in flat(x)] if isinstance(v, tuple) else [float(v)] if isinstance(v, (int, float)) else []
         for n in self.lit:
@@ -308,7 +321,7 @@ def choose(E, film, a):
                 k = -(-(pick[i + 1] - pick[i]) // a.gap)
                 pick[i + 1:i + 1] = [round(pick[i] + (pick[i + 1] - pick[i]) * j / k) for j in range(1, k)]
             i += 1
-    return sorted(pick), float(left)
+    return sorted({min(F, key=lambda f: abs(f - p)) for p in pick}), float(left)
 
 
 def rectangles(need, size, a):
@@ -459,7 +472,9 @@ def plan_whole(E, C, clock, film, a, pick, big, gain, lamps):
         found = []
         for p, q in todo:
             if q - p > 1:
-                m = (p + q) // 2
+                m = min((f for f in film.frames if p < f < q), key=lambda f: abs(2 * f - p - q), default=None)
+                if m is None:
+                    continue
                 if film.table:
                     E.pose(film.poses[m][0])
                 x = E.need(V, film.cams[m], slot[p], slot[q], gain)
@@ -704,10 +719,16 @@ def fill_holes(E, C, clock, film, a, f, tile=32):
 
 
 def shot(a, clock, film, E, C, big, out, lamps):
-    S, F = film.S, film.frames
-    film.lit -= {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
-    clock("BVH", E.still, *film.still)
-    clock("BVH", E.moving, *(film.spread if film.table else film.gather(None, None)))
+    S, F = film.S, film.all
+    film.steady = {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
+    film.lit -= film.steady
+
+    def trees():
+        clock("BVH", E.still, *film.still)
+        clock("BVH", E.moving, *(film.spread if film.table else film.gather(None, None)))
+    if lamps.groups or a.partial:
+        clock("read scene", film.more)
+    trees()
     pick, left = clock("choose views", choose, E, film, a)
     print(f"framethrift V2: frames {F[0]} to {F[-1]}, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}, "
           f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
@@ -719,16 +740,22 @@ def shot(a, clock, film, E, C, big, out, lamps):
         same = price(work, big, a) * (a.samples or a.full_samples) / len(F) if a.partial else samples_for(work, big, a, C, clock, F, film)
         print(f"framethrift V2: {len(work)} views for {len(F)} frames, the price of {price(work, big, a):.1f} whole ones or of {same:.0f} samples in every frame", flush=True)
         if a.method == "cycles" or a.method == "auto" and same > a.turn:
-            n = max(1, round(same))
+            n = max(1, round(same * 1.25))                     # measured on nine shots: what V2 really took was about a quarter more
             print(f"framethrift V2: plain Cycles is the better use of that time, {n} samples a frame", flush=True)
             t_frames = []
             for f in F:
                 t = time.perf_counter()
                 clock("frame_set", film.seek, f)
                 E.show(clock("plain", C.plain, clock, n))
-                out.q.put((f, clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())))
+                out.q.put((f, clock("view transform and copy", lambda: E.shown(2. ** (S.view_settings.exposure - C.expo)).copy())))
                 t_frames.append(time.perf_counter() - t)
             return dict(range=[F[0], F[-1]], method="cycles", same=round(same, 1), views=[], share={}, checks=log, probes=probes, unseen=left, doubt=[0], view_seconds=[], moving=len(film.table), lit=sorted(film.lit), rays=[(0, 0)] * len(F), t=t_frames, moments=[1])
+    if clock("read scene", film.more):
+        trees()
+        for p, q in zip(pick, pick[1:]):                       # a flash in a frame that had not been read
+            f = film.flashes(p, q, .3)
+            if f is not None and len(pick) < 60:
+                pick = sorted({*pick, f})
     V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
     each, slot, share = [], {}, {}
 
@@ -832,7 +859,7 @@ def main(argv=None, seek=None):
     p.add_argument("--partial", action=argparse.BooleanOptionalAction, default=False, help="experiment, no gain so far: views between the first ones render only what changed")
     p.add_argument("--wrong", type=float, default=.02, help="partial views: distance from the check render above which a tile is rendered again; about .01 is noise")
     p.add_argument("--method", choices=("auto", "v2", "cycles"), default="auto", help="auto: per shot, plain Cycles where V2 would have to path trace too much")
-    p.add_argument("--turn", type=float, default=15., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
+    p.add_argument("--turn", type=float, default=10., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
     p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
     p.add_argument("--flash", type=float, default=.01, help="a frame whose light jumps gets a view when the picture would be this wrong without")
     p.add_argument("--hole", type=float, default=.003, help="share of a frame seen by no view that makes that frame a view")
