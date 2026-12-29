@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1 (2026-12-29)
+
+- Fixed: a thing that came near the camera quickly could leave a faint frame of its own edge on the wall behind it, above all while the focus was being pulled. In two shots of our own film the number of visibly wrong blocks fell from 93 to 83 and from 37 to 33, and the frame is gone from the frames we looked at. The path traced share went from 43 to 46 % in one shot and from 40 to 37 % in the other; our still room and glass scenes take as long as before.
+- Fixed: where only one key frame shows a surface, its brightness correction ended abruptly, which could draw a thin line across an even area.
+- Scripts that replace `Renderer.seek` get the exposure of the scene too. Without it the error check of a brightened dark scene was too lax.
+- Two more tests.
+
 ## 1.3.0 (2026-12-29)
 
 - Dust, sparks and snow get four times the samples of the scene, because they were noisier than in a normal render. In a room with 160 sparks the picture is 2.4 dB closer to the truth and takes 4 s longer (94 s). In a snow scene that 1.2 lost by 2 dB, framethrift is now about level with a full render of the same time.

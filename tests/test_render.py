@@ -417,6 +417,37 @@ class Render(unittest.TestCase):
         plane("strands", (0, 1.2, 1.3), (1.2, 1.2), m)
         self.check(limit=LIMIT if bpy.context.scene.render.use_motion_blur else 5, reuse=False)
 
+    def test_thing_rising_in_front_leaves_no_ghost(self):
+        """Its blurred edge used to travel with the wall behind it, as a thin frame."""
+        s = world()
+        s.render.resolution_x, s.render.resolution_y = 2 * W, 2 * H
+        bpy.data.objects.remove(bpy.data.objects["near"])
+        d = s.camera.data.dof
+        d.use_dof, d.aperture_fstop = True, .6
+        for f, far in ((1, 6.5), (LAST, 2.)):
+            d.focus_distance = far
+            d.keyframe_insert("focus_distance", frame=f)
+        o = cube("phone", (0, .2, .2), (.45, .05, .7), material("phone", (.9, .9, .9), emit=.6))
+        key(o, "location", (0, .2, .45), (0, .2, 1.3))
+        blurred = s.render.use_motion_blur
+        self.check()
+        if not blurred:
+            for f in (3, 4):                               # the wall above it, where it will be later
+                x, y = (load(f"{self.dir}/{q}/{f:04d}.png")[8:65, 60:180, :3] for q in ("tool", "full"))
+                self.assertLess(np.abs(x - y).max(), 14, f"a ghost in frame {f}")
+
+    def test_script_with_its_own_seek_still_sees_the_exposure(self):
+        """The errors of a dark scene that is brightened afterwards count as bright as they look."""
+        s = world()
+        s.view_settings.exposure = 3
+        seek, ft.Renderer.seek = ft.Renderer.seek, lambda R, f: s.frame_set(f)
+        ft.VIEW[:] = 1., 1.
+        try:
+            ft.Frame(ft.Renderer(s, None), 2)
+        finally:
+            ft.Renderer.seek = seek
+        self.assertAlmostEqual(ft.VIEW[0], 8, places=4)
+
     def test_glass_in_front(self):
         world()
         cube("glass", (.1, 1.2, 1.2), (.9, .5, 1.2), material("glass", (1, 1, 1), rough=0., glass=1.))

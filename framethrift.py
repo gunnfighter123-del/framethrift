@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
@@ -400,9 +400,13 @@ class Renderer:
         t, self.now = time.time(), f
         self.go(f)
         bpy.context.view_layer.update()
+        self.exposure()
+        self.seeking += time.time() - t
+
+    def exposure(self):
+        """Errors count as bright as they will look."""
         v = self.S.view_settings
         VIEW[:] = 2. ** v.exposure, 1. if v.view_transform in ("Standard", "Raw") else 16.
-        self.seeking += time.time() - t
 
     def go(self, f):
         self.hook(f) if self.hook else self.S.frame_set(f)
@@ -627,6 +631,7 @@ class Frame:
 
     def __init__(self, R, f):
         R.seek(f)
+        R.exposure()                           # again, for scripts that bring their own seek
         self.f, self.geo, self.M = f, Geometry(), R.camera()
         self.id, self.u, self.v = R.visibility(self.geo)
         self.locate()
@@ -825,10 +830,70 @@ def outlines(img, T, A, B, limit, places):
         img.reshape(-1, C)[px[good]] = c[good, :C]
 
 
+def lowest(x, r):
+    """Smallest value within r pixels, in a square."""
+    for axis in (0, 1):
+        q, k, n = np.moveaxis(x, axis, 0), 1, 2 * r + 1
+        q = np.pad(q, ((r, r), (0, 0)), constant_values=np.inf)
+        while 2 * k <= n:
+            q, k = np.minimum(q[:-k], q[k:]), 2 * k
+        if k < n:
+            q = np.minimum(q[:len(q) - n + k], q[n - k:])
+        x = np.moveaxis(q, 0, axis)
+    return x
+
+
+def fringe(F, extra, limit=None):
+    """Pixels in which two things run into each other: near an outline, as far as the nearer one is out of focus.
+    With a limit only where their colours differ by more."""
+    w = np.minimum(F.w, 1e9).astype(np.float32)
+    reach, wide = getattr(F, "coc", 0) + np.full(w.shape, extra, np.float32), np.zeros(w.shape, np.float32)
+    for a, b in ((np.s_[1:], np.s_[:-1]), (np.s_[:, 1:], np.s_[:, :-1])):
+        edge = (F.obj[a] != F.obj[b]) | (np.abs(w[a] - w[b]) > .05 * np.minimum(w[a], w[b]))
+        r = np.where(w[a] < w[b], reach[a], reach[b]) * edge
+        for q in (a, b):
+            wide[q] = np.maximum(wide[q], r)
+    jobs, last = [], 0
+    for r in (1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48):
+        some = (wide > last) & ((wide <= r) | (r == 48))
+        last = r
+        if some.any():
+            jobs.append((some, r))
+    look = None if limit is None else tone(F.img).max(2)
+
+    def grow(q):
+        some, r = q
+        if look is not None:
+            some = some & (-lowest(-look, r) - lowest(look, r) > limit)
+        return lowest(1 - some.astype(np.float32), r) < .5
+    out = np.zeros(w.shape, bool)
+    for z in POOL.map(grow, jobs):
+        out |= z
+    return out
+
+
+def unstained(T, K, ok, limit):
+    """Without the pixels whose colour in the key frame holds some of a thing that is no longer next to them. The
+    blurred edge of a thing would otherwise travel with the wall behind it, as a ghost. Also returns which are stained."""
+    if getattr(K, "stain", None) is None:
+        K.stain = fringe(K, 2, limit)[..., None].astype(np.float32)
+    if getattr(T, "edge", None) is None:
+        T.edge = fringe(T, 3)
+    img, look = K.img, K.look
+    K.img, K.look = K.stain, None
+    stain, _ = pull(T, K)
+    K.img, K.look = img, look
+    stain = stain[..., 0] > .05
+    return ok & (T.edge | ~stain), stain
+
+
 def combine(T, A, B, limit, places=None):
     H, W = T.id.shape
     t = (T.f - A.f) / (B.f - A.f)
     (ca, oa), (cb, ob) = pull(T, A), pull(T, B)
+    ra, rb, (oa, sa), (ob, sb) = oa, ob, unstained(T, A, oa, limit), unstained(T, B, ob, limit)
+    dirty = (ra | rb) & ~(oa | ob)                 # nothing better there: to be path traced, unless it is only a pixel or two
+    oa, ob = oa | ra & dirty, ob | rb & dirty
     lost = None
     if T.through and A.through and B.through:
         # What a window shows moves with the things behind it, what it mirrors does not, and lenses bend everything.
@@ -836,14 +901,16 @@ def combine(T, A, B, limit, places=None):
         for K in (A, B):
             K.through.img, K.through.look = K.img, K.look
         (ca2, oa2), (cb2, ob2) = pull(T.through, A.through), pull(T.through, B.through)
+        (oa2, _), (ob2, _) = unstained(T.through, A.through, oa2, limit), unstained(T.through, B.through, ob2, limit)
         apart = lambda a, b: box_blur(np.abs(tone(a) - tone(b)).max(2), 2)
         other = T.through.behind & oa2 & ob2 & (~(oa & ob) | (apart(ca2, cb2) < apart(ca, cb)))
         # A highlight on the glass itself looks like disagreement too. Where one would be lost, look again.
         high = lambda x: spread(tone(x).max(2), 3)
         lost = other & (np.maximum(high(ca) - high(ca2), high(cb) - high(cb2)) > limit * 2.4)
         ca, cb = (np.where(other[..., None], x2, x) for x, x2 in ((ca, ca2), (cb, cb2)))
-        oa, ob = oa | other, ob | other
+        oa, ob, dirty = oa | other, ob | other, dirty & ~other
     img, hole, both = np.empty_like(ca), ~(oa | ob), oa & ob
+    fresh = ~(oa & sa | ob & sb)
 
     def blend(y):
         a, b = ca[y], cb[y]
@@ -860,8 +927,8 @@ def combine(T, A, B, limit, places=None):
         for (one, c), key in zip(alone, keys):
             gain = np.ones((int(one.sum()), 3), np.float32)
             for m, now, then in zip(share, light, key):
-                near = m[one] > .02
-                gain[near] = (now[one] / np.maximum(then[one], 1e-6))[near]
+                near = np.clip(m[one] / .1, 0, 1)[:, None]        # fades out, a step would show as a line
+                gain = gain * (1 - near) + now[one] / np.maximum(then[one], 1e-6) * near
             img[one, :3] = c[one, :3] * np.clip(gain, .25, 4)
     a, b, d = (np.empty((H, W, 3), np.float32) for _ in range(3))
 
@@ -885,9 +952,13 @@ def combine(T, A, B, limit, places=None):
     todo = hole.copy()
     for _ in range(2):
         mend(img, todo, T.obj)
+    # the other way round: a pixel that something burnt out covers only partly is already white, not the wall's colour
+    look = tone(img).max(2)
+    bright = -lowest(-look, 1)
+    dirty |= fresh & T.edge & (bright > .99) & (bright - look > .25)
     if NATIVE and places is not None:
         outlines(img, T, A, B, limit, places)
-    return img, hole, moved
+    return img, hole | dirty, moved
 
 
 def shrink(x, div):
@@ -1163,7 +1234,10 @@ class Job:
         for K in (A, B, F):
             if getattr(K, "soft", None) is None:
                 self.R.seek(K.f)
-                K.soft = box_blur((self.R.defocus(K.w) > .5).astype(np.float32), 1) > 0
+                K.coc = self.R.defocus(K.w).astype(np.float32)
+                K.soft = box_blur((K.coc > .5).astype(np.float32), 1) > 0
+                if K.through:
+                    K.through.coc = self.R.defocus(K.through.w).astype(np.float32)
         self.R.seek(F.f)
         return combine(F, A, B, self.a.threshold, spots(c.pixel_filter_type, c.filter_width))
 
