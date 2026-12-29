@@ -262,7 +262,7 @@ class BlurJob(ft.Job):
         """A key frame is an extra render here, so failing costs more: rest longer."""
         super().reject()
         if self.rest:
-            self.rest = max(self.rest, 2 * self.a.stride)
+            self.rest = max(self.rest, 4 * self.a.stride)
 
     def expose_key(self, K, other):
         if K.f in self.done:

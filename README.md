@@ -77,6 +77,8 @@ Same setup as the CPU table above, shutter 0.5. Speed is the tool's own estimate
 
 Quality is measured on every third frame, with the same noise seed for framethrift and the full render. Two cheaper ways, on the first two scenes: Blender's Vector Blur node on a sharp full render reached 48.0 and 46.1 dB (worst 44.8 and 43.1), and full renders with motion blur and so few samples that they take as long as framethrift reached 46.9 and 46.2 dB.
 
+The sharp key frames are extra renders. Where nothing can be reused, every attempt costs two of them before the tool gives up for the next 48 frames, so a hopeless 25-frame shot can take about 10% longer than a plain render.
+
 Limits: needs the compiled library (without it, and with rolling shutter or simulation nodes, every frame is rendered in full). Not available together with a `seek` function. A streak left by something only a pixel or two wide and much brighter than white can come out up to a pixel too narrow. The speed estimate in `report.json` is rougher with motion blur, because the key frames it is based on are sharp. Not measured on a GPU yet.
 
 ## When it helps, and when it does not
