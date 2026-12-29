@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.3.0
+## 1.3.0 (2026-12-29)
 
-- Dust, sparks and snow get four times the samples of the scene, because they were noisier than in a normal render. In a room with 160 sparks the picture is 2.4 dB closer to the truth and takes 4 s longer (94 s). In a snow scene that 1.2 lost by 2 dB, framethrift is now level with a full render of the same time.
+- Dust, sparks and snow get four times the samples of the scene, because they were noisier than in a normal render. In a room with 160 sparks the picture is 2.4 dB closer to the truth and takes 4 s longer (94 s). In a snow scene that 1.2 lost by 2 dB, framethrift is now about level with a full render of the same time.
 
 ## 1.2.1 (2026-12-29)
 

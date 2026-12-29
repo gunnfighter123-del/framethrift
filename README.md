@@ -61,7 +61,7 @@ We also use it on a short film of our own: vertical 720x1280, 12 samples, charac
 
 One run and six frames per scene; differences below about 0.4 dB mean nothing here. So: clearly better in three scenes, a tie in three, worse under flickering light. Measured with 1.1, the still room with 1.2, the particles with 1.3. In the mirror scene framethrift left far fewer visible blotches (0.09% of 8x8 blocks against 0.63%). In the tie scenes the picture with fewer samples flickered slightly less from frame to frame. The program was tuned on the still room, glass, hair and particles; the other three were only measured. For hair, `--threshold 0.035` brought the result level (47.0 against 47.0 dB) at 2.0x instead of 2.2x. Dithering was off on both sides.
 
-The particle result depends on the scene. In a second one, built by another tester, with 400 reflecting snowflakes in a night street, a fast camera and depth of field, framethrift took 148 s instead of about 192 s (1.3x), and a full render with fewer samples was just as good in the same time (40.3 dB each).
+The particle result depends on the scene. Another tester built two more. Sparks spraying from a grinder: 2.4x, and 37.8 dB against 34.8 dB for fewer samples in the same time and 36.1 dB for all 64 samples. 400 reflecting snowflakes in a night street, with a fast camera and depth of field: only 1.2x to 1.3x, and about as good as fewer samples in the same time (40.2 against 40.5 dB; our own run gave 40.3 dB for both), with a worse worst spot.
 
 With few samples the balance is better. Three shots of our own film, 720x1280, 12 samples, one run each, four frames per shot, measured with 1.0.1 against an independent 128-sample render:
 
