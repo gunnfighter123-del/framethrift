@@ -14,8 +14,6 @@ blender -b scene.blend -P framethrift.py -- --out frames/
 
 There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
-**This is a release candidate of 1.0.** It passes its tests; a few large scenes are still being tried.
-
 ## Results
 
 ### On a GPU
@@ -88,6 +86,7 @@ Limits: needs the compiled library (without it, and with rolling shutter or simu
 | Interiors, slow or medium camera moves | Everything on screen moves or spins |
 | Expensive frames (many samples, slow light paths) | Frames that already render in about a second |
 | Few moving characters | Large mirrors, glass or water filling the picture |
+| | Smoke and fog that move: little gain, and fine wisps come out softer |
 
 Not supported, and refused with a message: EEVEE, compositor nodes, the video sequencer, panoramic cameras, stereoscopy, burned-in metadata, and simulations that are not baked (frames are not rendered in order).
 Only the final image is written, no render passes. Render regions are ignored.
