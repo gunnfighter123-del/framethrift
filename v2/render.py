@@ -149,6 +149,10 @@ class Film:
         self.move_ids = np.concatenate([np.full(n, self.ids.setdefault(k, len(self.ids)), np.int32) for k, (_, n) in self.table.items()]) if self.table else np.zeros(0, np.int32)
         put = lambda q: np.concatenate([q.get(k, base[k]) for k in base])
         self.poses = {f: (put(q), self.move_ids) for f, q in there.items()} if self.table else {}
+        # the search tree is built once and then only stretched: build it with every object unfolded, not shrunk to a point
+        wide = lambda t: float(np.ptp(t.reshape(-1, 3), axis=0).sum())
+        best = {k: max([base[k]] + [q[k] for q in list(there.values())[::4] if k in q], key=wide) if k in self.extra or any(k in q and wide(q[k]) == 0 for q in there.values()) else base[k] for k in base}
+        self.spread = (np.concatenate(list(best.values())), self.move_ids) if self.table else None
         self.open = {f: ([c for c, _ in v], [put(q) for _, q in v] if self.table else None) for f, v in shut.items()}
         self.still = self.gather(first, {k: v for k, v in first.table.items() if k not in moves})
         self.tris = len(first.tri)
@@ -513,7 +517,7 @@ def price(work, big, a):
 
 class Cycles:
     def __init__(self, S, size, samples):
-        self.S, self.tmp = S, tempfile.mkdtemp(prefix="ft2-")
+        self.S, self.tmp, self.kept = S, tempfile.mkdtemp(prefix="ft2-"), []
         r = S.render
         self.own = [(o, k, getattr(o, k)) for o, k in ((r, "use_motion_blur"), (r, "resolution_x"), (r, "resolution_y"), (r, "resolution_percentage"), (S.camera.data.dof, "use_dof"), (S.cycles, "filter_width"), (S.cycles, "samples"))]
         self.lens = S.camera.data.dof.use_dof
@@ -545,8 +549,16 @@ class Cycles:
         bpy.data.images.remove(q)
         return px.reshape(n, n, n, 4)[..., :3].copy(), lo, hi
 
-    def path_trace(self, clock, box=None, lens=False):
+    def sharp(self):
+        """Back from the settings of the file to those of the views."""
+        for o, k, v in self.kept:
+            setattr(o, k, v)
+        self.kept = []
+
+    def path_trace(self, clock, box=None, lens=False, plain=False):
         """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered."""
+        if not plain:
+            self.sharp()
         r = self.S.render
         r.use_border = r.use_crop_to_border = box is not None
         if box:
@@ -562,17 +574,16 @@ class Cycles:
 
     def plain(self, clock, samples, box=None):
         """The frame as the file asks for it, with fewer samples, or a box of it."""
-        kept = [(o, k, getattr(o, k)) for o, k, _ in self.own]
-        for o, k, v in self.own:
-            setattr(o, k, v)
+        if not self.kept:                                      # stays that way until the next view: every change makes Cycles read the scene again
+            self.kept = [(o, k, getattr(o, k)) for o, k, _ in self.own]
+            for o, k, v in self.own:
+                setattr(o, k, v)
         self.S.cycles.samples = samples
-        x = self.path_trace(clock, box, self.lens)
-        for o, k, v in kept:
-            setattr(o, k, v)
-        return x
+        return self.path_trace(clock, box, self.lens, plain=True)
 
     def probe(self, clock, size):
         """The whole frame, small."""
+        self.sharp()
         r = self.S.render
         was = r.resolution_x, r.resolution_y
         r.resolution_x, r.resolution_y = size
@@ -696,7 +707,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
     S, F = film.S, film.frames
     film.lit -= {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
     clock("BVH", E.still, *film.still)
-    clock("BVH", E.moving, *(film.poses[F[0]] if film.table else film.gather(None, None)))
+    clock("BVH", E.moving, *(film.spread if film.table else film.gather(None, None)))
     pick, left = clock("choose views", choose, E, film, a)
     print(f"framethrift V2: frames {F[0]} to {F[-1]}, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}, "
           f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)

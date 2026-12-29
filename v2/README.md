@@ -102,6 +102,27 @@ Of 2.5 s a frame on average, views take 1.66 (9 s each), stepping and reading th
 Even with free views a frame would take .8 s. The price in the table above missed eller, because it left the lens rays out. `--method auto` now
 times the lens rays and a sample of plain Cycles in the shot itself; `--turn` is 15, chosen after these results, so not yet tested.
 
+### Second and third tour, 1080x1920
+
+| Scene | Seconds a frame | V2 | Plain Cycles, same time | Flicker V2 / Cycles |
+|---|---|---|---|---|
+| ses | 0.79 | 44.83 dB | 39.69 dB, 3 samples | 0.88 / 1.67 |
+| binis | 1.87 | 41.07 dB | 36.08 dB, 8 | 1.43 / 2.49 |
+| uc | 2.95 | 41.22 dB | 42.25 dB, 18 | 1.21 / 1.52 |
+
+One run each. With these V2 is better in five of eight shots at the same time, in a sixth (kart) it is .6 dB behind; it flickers less in all eight.
+donus did not finish with V2 in 900 s (`auto` gave it to plain Cycles: 491 s).
+
+Looking at the pictures showed black patches in the corners of uc and eller, where no view had seen the surface. They are now rendered by plain Cycles in
+small boxes: gone on the card, uc 42.53 dB, eller 39.60 dB, but uc takes 173 s instead of 144 and eller 205 instead of 147 s, so neither beats plain Cycles
+at equal time. A pale ghost around the chin and the fingers of eller is still there.
+
+Fewer samples in the views (`--samples 24 --first 8 --most 16 --limit .004`) are 1.5 to 1.7 times as fast, but cost 1.7 to 2.8 dB on five of six shots. That is not a speedup
+at the same quality.
+
+`--method auto` against its own other branch (`--method cycles`, which has also paid for reading and planning): uc 42.53 V2 / 40.95 Cycles (173 s / 133 s),
+eller 39.60 / 39.08 (205 s / 143 s), kart 44.58 / 43.83 (196 s / 197 s, and auto chose Cycles). So the threshold is still not right.
+
 ## First tour on the RTX 3060
 
 1920x1080, Blender 4.5.10, OptiX, 15 values per line unless noted, medians in seconds. At commit 761f138, before subdivision levels were matched.
