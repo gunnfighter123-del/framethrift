@@ -226,6 +226,10 @@ class BlurJob(ft.Job):
         r = S.render
         self.offset = {"START": .5, "END": -.5}.get(r.motion_blur_position, 0) * r.motion_blur_shutter
 
+    def go(self, f):
+        self.R.look_through(f)
+        self.R.seek(f)
+
     def frame(self, f):
         self.R.look_through(f)
         F = self.timed("visibility", ft.Frame, self.R, f + self.offset)
@@ -328,4 +332,5 @@ class BlurJob(ft.Job):
                     self.measure_overhead(A)
                 B = self.key(b)
                 self.segment(A, B)
+                self.sprinkle()
                 before, A, a = A, B, b

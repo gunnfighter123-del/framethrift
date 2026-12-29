@@ -231,6 +231,42 @@ class Geometry:
         return out
 
 
+def specks(R, frames):
+    """Objects that are many, small and on the move, such as dust, sparks or snow. Too small for the geometry to help,
+    but cheap to render on their own. Returns the objects, none if this scene is not suited to it."""
+    size, real, last, moves = {}, {}, {}, {}
+    bad = lambda m: smoky(m) or m and m.node_tree and any(q.type in ("BSDF_GLASS", "BSDF_REFRACTION") or q.type == "BSDF_PRINCIPLED" and (q.inputs["Transmission Weight"].is_linked or q.inputs["Transmission Weight"].default_value > 0) for q in m.node_tree.nodes)
+    w = R.S.world
+    if w and w.node_tree and any(q.type == "OUTPUT_WORLD" and q.inputs["Volume"].is_linked for q in w.node_tree.nodes):
+        return []
+    for f in frames:
+        R.seek(f)
+        M, there = R.camera(), {}
+        dg, unit = bpy.context.evaluated_depsgraph_get(), np.linalg.norm(M[:2, :3], axis=1) * [R.W / 2, R.H / 2]
+        for inst in dg.object_instances:
+            ob = inst.object
+            if ob.type == "VOLUME" or ob.type in GEOMETRY and ob.is_shadow_catcher:
+                return []
+            if ob.type not in GEOMETRY or not ob.visible_camera or ob.hide_render or inst.is_instance and not inst.show_self:
+                continue
+            m, box = np.array(inst.matrix_world), np.array(ob.bound_box)
+            mid = m @ [*box.mean(0), 1]
+            x, y, _, z = M @ mid
+            key = ob.name_full, tuple(inst.persistent_id) if inst.is_instance else ()
+            there[key] = mid
+            real[ob.original] = max(real.get(ob.original, 0), long := np.linalg.norm((box[6] - box[0]) @ m[:3, :3].T))
+            if z > 0 and max(abs(x), abs(y)) < 1.1 * z:
+                size.setdefault(ob.original, []).append(long * unit.max() / z)
+            if key in last:
+                moves.setdefault(ob.original, []).append(np.abs(last[key] - mid).max() > 1e-6)
+        last = there
+    out = [ob for ob, d in size.items() if np.median(d) < .03 * max(R.W, R.H) and np.mean(moves.get(ob, [0])) > .5 and not any(bad(q.material) for q in ob.material_slots)]
+    if sum(len(size[ob]) for ob in out) < 20 * len(frames):
+        return []
+    # those that were outside the picture in all of these frames
+    return out + [ob for ob, d in real.items() if ob not in size and d <= max(real[o] for o in out) and np.mean(moves.get(ob, [0])) > .5 and not any(bad(q.material) for q in ob.material_slots)]
+
+
 def sheet(co, k):
     """Mesh of separate polygons with k corners each."""
     n = co.size // 3
@@ -284,7 +320,7 @@ class Renderer:
         self.S, self.args, self.hook = scene, args, seek
         self.now, self.seeking = None, 0.
         self.tmp = tempfile.mkdtemp(prefix="framethrift-")
-        self.spent = dict(key=0., full=0., repair=0., visibility=0., audit=0., total=0.)
+        self.spent = dict(key=0., full=0., repair=0., visibility=0., audit=0., specks=0., total=0.)
         r = scene.render
         r.use_persistent_data = True
         r.use_file_extension = True
@@ -445,6 +481,26 @@ class Renderer:
             return np.full_like(w, np.inf)
         return cd.lens * 1e-3 / (2 * cd.dof.aperture_fstop) * np.abs(1 / focus - 1 / np.maximum(w, 1e-6)) * cd.lens / min(cd.sensor_width, cd.sensor_height) * big
 
+    layer, specks, others = "all", (), ()
+
+    def show(self, layer):
+        """Which part the next renders contain: "all", "ground" (the specks only light and shade it) or "specks" (cut
+        out by everything in front of them, transparent elsewhere)."""
+        if layer == self.layer:
+            return
+        S, c = self.S, self.S.cycles
+        if not self.others:
+            self.others = [ob for ob in bpy.data.objects if ob not in self.specks and not ob.is_holdout]
+            self.usual = S.render.film_transparent, c.use_denoising, c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples
+        self.layer, only = layer, layer == "specks"
+        for ob in self.specks:
+            ob.visible_camera = layer != "ground"
+        for ob in self.others:
+            ob.is_holdout = only
+        S.render.film_transparent, c.use_denoising, c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = \
+            (True, False, True, max(.02, self.usual[3]) if self.usual[2] else .02, 8) if only else self.usual      # empty pixels end early
+        self.now = None
+
     def place(self, co):
         """World coordinates of the mask to coordinates in its object."""
         return co
@@ -498,7 +554,7 @@ class Renderer:
         im = bpy.data.images.new("ft out", self.W, self.H, alpha=True, float_buffer=True)
         im.pixels.foreach_set(img[::-1].astype(np.float32).ravel())
         s = self.S.render.image_settings
-        s.file_format, s.color_mode, s.color_depth = "PNG", "RGBA" if self.S.render.film_transparent else "RGB", "8"
+        s.file_format, s.color_mode, s.color_depth = "PNG", "RGBA" if (self.usual[0] if self.others else self.S.render.film_transparent) else "RGB", "8"
         im.save_render(path + ".part.png", scene=self.S)
         os.replace(path + ".part.png", path)             # an interrupted run never leaves half a frame behind
         bpy.data.images.remove(im)
@@ -926,6 +982,7 @@ class Job:
         self.end = args.end if args.end is not None else S.frame_end
         self.log, self.shaded = [], 0.
         self.full_times, self.rejected, self.rest = [], 0, 0
+        self.waiting, self.t_specks = [], 0.
         os.makedirs(args.out, exist_ok=True)
         self.check_settings()
 
@@ -958,10 +1015,35 @@ class Job:
         return r
 
     def out(self, F, how, share):
-        self.R.save(F.img, self.path(F.f))
-        self.log.append(dict(frame=F.f, how=how, shaded=round(share, 4)))
+        if self.R.layer == "ground":
+            self.waiting.append((F.f, F.img, how, share))
+        else:
+            self.write(F.f, F.img, how, share)
+
+    def sprinkle(self):
+        """Render the specks of the finished frames and lay them over."""
+        if not self.waiting:
+            return
+        self.R.show("specks")
+        for f, img, how, share in sorted(self.waiting, key=lambda q: q[0]):
+            self.go(f)
+            t = time.time()
+            top = self.timed("specks", self.R.full)
+            took = time.time() - t
+            self.t_specks = min(self.t_specks or took, took)
+            a = np.clip(top[..., 3:], 0, 1)
+            self.write(f, np.maximum(top, 0) + img * (1 - a), how, share)
+        self.waiting = []
+        self.R.show("ground")
+
+    def go(self, f):
+        self.R.seek(f)
+
+    def write(self, f, img, how, share):
+        self.R.save(img, self.path(f))
+        self.log.append(dict(frame=f, how=how, shaded=round(share, 4)))
         self.shaded += share
-        print(f"framethrift: frame {F.f} {how}, {100 * share:.1f}% path traced", flush=True)
+        print(f"framethrift: frame {f} {how}, {100 * share:.1f}% path traced", flush=True)
 
     def frame(self, f):
         return self.timed("visibility", Frame, self.R, f)
@@ -980,11 +1062,16 @@ class Job:
         """A full frame that will not serve as a key frame: no visibility buffer, no audit."""
         F = Plain()
         F.f = f
-        self.R.seek(f)
+        now = self.R.layer
+        if now != "all":
+            self.sprinkle()
+            self.R.show("all")
+        self.go(f)
         t = time.time()
         F.img = self.timed("full", self.R.full)
         self.full_times.append(time.time() - t)
         self.out(F, "full", 1.)
+        self.R.show(now)
 
     def reject(self):
         """Reuse keeps failing: stop trying for a while, twice as long each time."""
@@ -1090,7 +1177,7 @@ class Job:
         F = self.frame(f)
         bad, share = self.attempt(F, A, B)
         checking = time.time() - t - self.R.seeking      # a full render has to set the scene up as well
-        return F, bad, share, checking + (share + self.overhead * (share > 0)) * self.t_full < self.t_full
+        return F, bad, share, checking + self.t_specks + (share + self.overhead * (share > 0)) * self.t_full < self.t_full
 
     def loop(self):
         A = None
@@ -1107,6 +1194,7 @@ class Job:
                     B = self.key(b)
                     self.segment(A, B)
                     A = B
+                self.sprinkle()
             a = b
             if a >= self.end:
                 break
@@ -1118,7 +1206,13 @@ class Job:
             print("framethrift: playing the simulation nodes once from the start", flush=True)
             for f in range(min(self.R.S.frame_start, self.start), self.end + 1 + self.motion_blur):
                 self.R.S.frame_set(f)
+        ends = sorted({self.start, (self.start + self.end) // 2, self.end - 1} & set(range(self.start, self.end)))
+        self.R.specks = specks(self.R, [q for f in ends for q in (f, f + 1)]) if NATIVE else []
+        if self.R.specks:
+            print("framethrift: rendered on their own because they are many and small:", ", ".join(ob.name for ob in self.R.specks[:3]), "..." * (len(self.R.specks) > 3), flush=True)
+            self.R.show("ground")
         self.loop()
+        self.sprinkle()
         n = self.end - self.start + 1
         sp = self.R.spent
         sp["total"] = time.time() - t0
