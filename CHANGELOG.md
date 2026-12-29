@@ -5,6 +5,8 @@
 - Fixed: a thing that came near the camera quickly could leave a faint frame of its own edge on the wall behind it, above all while the focus was being pulled.
 - Fixed: faint blocks and lines on even areas that only one of the two key frames shows. Their brightness was guessed from the surroundings; now it is measured with the small render that checks the frame anyway.
 - In two shots of our own film the number of visibly wrong 8x8 blocks per frame fell from 93 to 57 and from 37 to 20, with 44 % of the pixels path traced instead of 43 % and 36 % instead of 40 %. Our still room, glass and television scenes stayed the same; the mirror scene lost 0.1 dB.
+- The price: in one other shot of the film 38 % of the pixels are path traced instead of 28 %, and a frame takes 16.4 s instead of 14.6 s without looking better. Two more shots took as long as before. Hair and mirror scenes lost 0.1 to 0.2 dB, a scene with a pulled focus gained 0.2 dB (one run each, CPU).
+- Known, also in 1.3.0: the blurred outer rim of a thing in front can come out ragged for a few frames while the focus is being pulled.
 - Scripts that replace `Renderer.seek` get the exposure of the scene too. Without it the error check of a brightened dark scene was too lax.
 - Three more tests.
 
