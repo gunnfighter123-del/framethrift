@@ -709,6 +709,7 @@ def combine(T, A, B, limit, places=None):
     H, W = T.id.shape
     t = (T.f - A.f) / (B.f - A.f)
     (ca, oa), (cb, ob) = pull(T, A), pull(T, B)
+    lost = None
     if T.through and A.through and B.through:
         # What a window shows moves with the things behind it, what it mirrors does not, and lenses bend everything.
         # Go by the key frames: where they agree better about the things behind, take those.
@@ -717,6 +718,9 @@ def combine(T, A, B, limit, places=None):
         (ca2, oa2), (cb2, ob2) = pull(T.through, A.through), pull(T.through, B.through)
         apart = lambda a, b: box_blur(np.abs(tone(a) - tone(b)).max(2), 2)
         other = T.through.behind & oa2 & ob2 & (~(oa & ob) | (apart(ca2, cb2) < apart(ca, cb)))
+        # A highlight on the glass itself looks like disagreement too. Where one would be lost, look again.
+        high = lambda x: spread(tone(x).max(2), 3)
+        lost = other & (np.maximum(high(ca) - high(ca2), high(cb) - high(cb2)) > limit * 2.4)
         ca, cb = (np.where(other[..., None], x2, x) for x, x2 in ((ca, ca2), (cb, cb2)))
         oa, ob = oa | other, ob | other
     img, hole, both = np.empty_like(ca), ~(oa | ob), oa & ob
@@ -755,6 +759,8 @@ def combine(T, A, B, limit, places=None):
         far[y] = (np.maximum(beyond(p, q), beyond(q, p)) * seen[z])[y.start - z.start:y.stop - z.start]
     each(differ, H)
     moved = box_blur(far, 1) > limit * .6
+    if lost is not None:
+        moved |= lost
     # holes too small to be worth a repair take the colour of the same object next to them
     todo = hole.copy()
     for _ in range(2):
