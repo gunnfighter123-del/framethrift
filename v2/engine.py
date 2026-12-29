@@ -29,6 +29,8 @@ class Views:
     rgb: wp.array(dtype=wp.vec3, ndim=3)
     obj: wp.array(dtype=wp.int32, ndim=3)
     z: wp.array(dtype=wp.float32, ndim=3)
+    base: wp.array(dtype=wp.vec3, ndim=3)      # light without the lamps that change
+    lamp: wp.array(dtype=wp.vec3, ndim=4)      # what each group of them adds: view, group
     ok: wp.array(dtype=wp.uint8, ndim=3)       # 0 nothing known, 1 next to an edge, 2 clean
     cam: wp.array(dtype=Cam)
     moving: wp.array(dtype=wp.vec3, ndim=2)    # corner points of the moving triangles when the view was made
@@ -143,9 +145,7 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
                 if wp.abs(wp.dot(q - p, n)) > slack:
                     continue
             w = (wp.abs(1.0 - float(i) - fx) + 1e-4) * (wp.abs(1.0 - float(j) - fy) + 1e-4)
-            if V.ok[k, yi, xi] == wp.uint8(1):
-                w = w * 0.02
-            else:
+            if V.ok[k, yi, xi] == wp.uint8(2):
                 clean += 1
             g = V.rgb[k, yi, xi]
             total += g * w
@@ -260,6 +260,36 @@ def k_first(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.i
         q = 1.0 / wp.dot(h.p - c.eye, c.forward)
     inv[y, x] = q
     wp.atomic_max(tiles, y / 16, x / 16, c.coc * wp.abs(1.0 - c.focus * q))
+
+
+@wp.kernel
+def k_travel(s: Scene, c: Cam, a: Cam, b: Cam, pa: wp.array(dtype=wp.vec3), pb: wp.array(dtype=wp.vec3), W: wp.int32, H: wp.int32, tiles: wp.array(dtype=wp.float32, ndim=2)):
+    """Pixels a surface moves while the shutter is open, at every fourth pixel."""
+    y, x = wp.tid()
+    X = x * 4 + 2
+    Y = y * 4 + 2
+    h = trace(s, c.eye, direction(c, (float(X) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(Y) + 0.5) / float(H) * 2.0))
+    p = h.p
+    q = h.p
+    if h.obj < 0:
+        p = c.eye + h.d * FAR
+        q = p
+    elif h.moves == 1:
+        w = 1.0 - h.u - h.v
+        p = pa[h.tri * 3] * h.u + pa[h.tri * 3 + 1] * h.v + pa[h.tri * 3 + 2] * w
+        q = pb[h.tri * 3] * h.u + pb[h.tri * 3 + 1] * h.v + pb[h.tri * 3 + 2] * w
+    u = screen(a, p)
+    v = screen(b, q)
+    if u[2] > 0.0 and v[2] > 0.0:
+        dx = (u[0] - v[0]) * 0.5 * float(W)
+        dy = (u[1] - v[1]) * 0.5 * float(H)
+        wp.atomic_max(tiles, Y / 16, X / 16, wp.min(wp.sqrt(dx * dx + dy * dy), 200.0))
+
+
+@wp.kernel
+def k_between(a: wp.array(dtype=wp.vec3), b: wp.array(dtype=wp.vec3), s: wp.float32, out: wp.array(dtype=wp.vec3)):
+    i = wp.tid()
+    out[i] = a[i] * (1.0 - s) + b[i] * s
 
 
 @wp.kernel
@@ -425,6 +455,15 @@ def k_differ(s: Scene, c: Cam, V: Views, i: wp.int32, j: wp.int32, W: wp.int32, 
     wp.atomic_add(sums, 1, 1.0)
 
 
+@wp.kernel
+def k_lamps(base: wp.array(dtype=wp.vec3, ndim=2), lamp: wp.array(dtype=wp.vec3, ndim=3), ratio: wp.array(dtype=wp.vec3), out: wp.array(dtype=wp.vec3, ndim=2)):
+    y, x = wp.tid()
+    c = base[y, x]
+    for g in range(ratio.shape[0]):
+        c += wp.cw_mul(lamp[g, y, x], ratio[g])
+    out[y, x] = wp.max(c, wp.vec3(0.0))
+
+
 def blackman_harris(width):
     """Offsets of the pixel filter of Cycles, as an inverse distribution."""
     x = np.linspace(-.5, .5, 2001)
@@ -474,15 +513,17 @@ class Engine:
         c.coc = c.lens / c.focus / float(np.linalg.norm(q["right"])) * self.W / 2 if q["lens"] else 0.
         return c
 
-    def allot(self, n, moving_points, size=None):
+    def allot(self, n, moving_points, size=None, lamps=0):
         W, H = size or (self.W, self.H)
         z = lambda t, *s: wp.zeros(s, dtype=t, device=self.d)
         V = Views()
         V.rgb, V.obj, V.z, V.ok = z(wp.vec3, n, H, W), z(wp.int32, n, H, W), z(wp.float32, n, H, W), z(wp.uint8, n, H, W)
+        if lamps:
+            V.base, V.lamp = z(wp.vec3, n, H, W), z(wp.vec3, n, lamps, H, W)
         V.cam, V.moving = z(Cam, n), z(wp.vec3, n, max(moving_points, 1))
         return V
 
-    def record(self, V, k, cam, rgb=None):
+    def record(self, V, k, cam, rgb=None, lamps=()):
         """Fills view k with the scene as it is posed now."""
         H, W = V.obj.shape[1:]
         c = self.cam(cam)
@@ -492,7 +533,17 @@ class Engine:
         if self.S.has_move:
             wp.copy(V.moving[k], self.m1.points)
         if rgb is not None:
-            wp.copy(V.rgb[k], wp.array(rgb[..., :3].astype(np.float32), dtype=wp.vec3, device=self.d))
+            up = lambda x: wp.array(np.ascontiguousarray(x[..., :3], np.float32), dtype=wp.vec3, device=self.d)
+            wp.copy(V.base[k] if lamps else V.rgb[k], up(rgb))
+            for g, x in enumerate(lamps):
+                wp.copy(V.lamp[k][g], up(x))
+
+    def lamps(self, V, ratios, views):
+        """Puts the changing lamps of these views at the power they have now."""
+        if ratios:
+            q = wp.array(np.asarray(ratios, np.float32), dtype=wp.vec3, device=self.d)
+            for k in views:
+                wp.launch(k_lamps, V.rgb.shape[1:], [V.base[k], V.lamp[k], q, V.rgb[k]], device=self.d)
 
     def covered(self, V, k, cam, still_only):
         H, W = V.obj.shape[1:]
@@ -506,25 +557,52 @@ class Engine:
         q = q.numpy()
         return float(q[0] / q[1])
 
-    def frame(self, V, cam, order, blend, first=8, most=32, limit=.004, blur=.35):
-        """One output frame, linear light, left in GPU memory. Returns how many pixels needed how many lens rays."""
+    def lens_rays(self, V, a, cam, todo, n, first, many, shutter):
+        """Rays first..first+many for n pixels, spread over the moments the shutter is open."""
+        if not shutter:
+            wp.launch(k_lens, n, a + [todo, first, many, self.table, self.acc, self.var], device=self.d)
+            return
+        cams, points, moments = shutter
+        k = -(-many // moments)
+        for m in range(moments):
+            t = (m + .5) / moments * 2                         # 0 opens, 1 middle, 2 closes
+            i = min(int(t), 1)
+            c = self.cam({q: np.asarray(cams[i][q]) * (1 - t + i) + np.asarray(cams[i + 1][q]) * (t - i) for q in cams[0]})
+            if points:
+                wp.launch(k_between, len(points[0]), [points[i], points[i + 1], t - i, self.m1.points], device=self.d)
+                self.m1.refit()
+            wp.launch(k_lens, n, a[:1] + [c] + a[2:] + [todo, first + m * k, k, self.table, self.acc, self.var], device=self.d)
+
+    def frame(self, V, cam, order, blend, first=8, most=32, limit=.004, blur=.35, shutter=None):
+        """One output frame, linear light, left in GPU memory. Returns how many pixels needed how many lens rays.
+        shutter: cameras and corner points of the moving triangles when it opens, half way, and when it closes."""
         W, H, d = self.W, self.H, self.d
         c = self.cam(cam)
         o = wp.array(np.asarray(order, np.int32), device=d)
         a = [self.S, c, V, o, len(order), float(blend), W, H]
         self.tiles.zero_()
         wp.launch(k_first, (H, W), a + [self.out, self.obj, self.inv, self.tiles], device=d)
+        if shutter:
+            cams, tri = shutter
+            points = [wp.array(q.reshape(-1, 3), dtype=wp.vec3, device=d) for q in tri] if self.S.has_move else None
+            e = points or [wp.zeros(1, dtype=wp.vec3, device=d)] * 3
+            far = wp.zeros_like(self.tiles)
+            wp.launch(k_travel, (H // 4, W // 4), [self.S, c, self.cam(cams[0]), self.cam(cams[2]), e[0], e[2], W, H, far], device=d)
+            v = far.numpy()
+            wp.copy(self.tiles, wp.array(np.maximum(self.tiles.numpy(), v), dtype=wp.float32, device=d))
+            self.moments = int(np.clip(np.ceil(v.max()), 1, 32))
+            shutter = (cams, points, self.moments)
         self.count.zero_()
         wp.launch(k_hard, (H, W), [self.obj, self.inv, self.tiles, blur, self.count, self.todo], device=d)
         n = int(self.count.numpy()[0])
         m = 0
         if n:
-            wp.launch(k_lens, n, a + [self.todo, 0, first, self.table, self.acc, self.var], device=d)
+            self.lens_rays(V, a, cam, self.todo, n, 0, first, shutter)
             self.count.zero_()
             wp.launch(k_more, n, [self.todo, self.var, limit, self.count, self.more], device=d)
             m = int(self.count.numpy()[0])
             if m:
-                wp.launch(k_lens, m, a + [self.more, first, most - first, self.table, self.acc, self.var], device=d)
+                self.lens_rays(V, a, cam, self.more, m, first if not shutter else -(-first // self.moments) * self.moments, most - first, shutter)
             wp.launch(k_put, n, [self.todo, self.acc, self.var, self.out], device=d)
         for _ in range(3):
             wp.launch(k_mend, (H, W), [self.out, self.obj, self.tmp], device=d)

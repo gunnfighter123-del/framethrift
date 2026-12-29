@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """framethrift V2 prototype: blender -b scene.blend -P v2/render.py -- --out frames/ [--video out.mp4]
 Cycles path traces a few sharp views, engine.py makes every output frame out of them on the GPU. Experimental:
-hair, volumes, displacement, transparency, reflections that move and motion blur are not handled. See v2/README.md."""
+hair, volumes, displacement, transparency and objects that appear or disappear are not handled. See v2/README.md."""
 import argparse, json, os, queue, shutil, subprocess, sys, tempfile, threading, time
 T0 = time.time()
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -27,7 +27,7 @@ class Film:
 
     def __init__(self, S, frames):
         self.S, self.frames, self.changed, self.lit = S, frames, set(), set()
-        self.ids = {}
+        self.ids, self.lamps = {}, {o.name_full: o.data.name_full for o in S.objects if o.type == "LIGHT"}
         dg = bpy.context.evaluated_depsgraph_get()
 
         def note(scene, dg=None):
@@ -40,10 +40,18 @@ class Film:
         S.frame_set(frames[0])
         first = ft.Geometry()
         bpy.app.handlers.frame_change_post.append(note)
-        self.cams = {}
+        self.cams, self.open, r = {}, {}, S.render             # open: cameras and moving triangles through the shutter
+        half = r.motion_blur_shutter / 2 if r.use_motion_blur else 0
+        mid = dict(CENTER=0, START=half, END=-half)[r.motion_blur_position]
         for f in frames:                                       # what moves has to be known before anything is stored
             S.frame_set(f)
             self.cams[f] = self.camera()
+            if half:
+                cams = []
+                for t in (f + mid - half, f + mid, f + mid + half):
+                    S.frame_set(int(t // 1), subframe=t % 1)
+                    cams.append(self.camera())
+                self.open[f] = cams, None
         bpy.app.handlers.frame_change_post.remove(note)
         S.frame_set(frames[-1])
         for ob in bpy.data.objects:                            # instances and children follow what changed
@@ -56,12 +64,21 @@ class Film:
         self.poses = {}
         if self.table:
             for f in frames:
-                S.frame_set(f)
-                g = ft.Geometry()
-                if any(g.table.get(k, (0, 0))[1] != n for k, (_, n) in self.table.items()):
-                    sys.exit("framethrift V2: an object appears, disappears or changes its number of faces; not supported yet")
-                self.poses[f] = self.gather(g, {k: g.table[k] for k in self.table})
+                self.poses[f] = self.posed(f)
+                if half:
+                    self.open[f] = self.open[f][0], [self.posed(t)[0] if t != f else self.poses[f][0] for t in (f + mid - half, f + mid, f + mid + half)]
         self.tris = len(first.tri)
+
+    def lamp_data(self, names):
+        """The light of a lamp has a name of its own, and animated lamps report it."""
+        return {self.lamps[n] for n in names if n in self.lamps}
+
+    def posed(self, t):
+        self.S.frame_set(int(t // 1), subframe=t % 1)
+        g = ft.Geometry()
+        if any(g.table.get(k, (0, 0))[1] != n for k, (_, n) in self.table.items()):
+            sys.exit("framethrift V2: an object appears, disappears or changes its number of faces; not supported yet")
+        return self.gather(g, {k: g.table[k] for k in self.table})
 
     def gather(self, g, table):
         if not table:
@@ -213,65 +230,74 @@ class Writer:
             raise self.error
 
 
-def main():
-    p = argparse.ArgumentParser(prog="framethrift V2")
-    p.add_argument("--out", help="folder for raw frames (.npy, 8 bit), for measuring")
-    p.add_argument("--video"); p.add_argument("--nvenc", action="store_true")
-    p.add_argument("--start", type=int); p.add_argument("--end", type=int)
-    p.add_argument("--samples", type=int, help="samples of the path traced views, default as in the file")
-    p.add_argument("--scale", type=float, default=1., help="size of the views relative to the output; the samples are lowered to match")
-    p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves")
-    p.add_argument("--differ", type=float, default=.002, help="disagreement of neighbouring views above which another is made between them")
-    p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
-    p.add_argument("--candidates", type=int, default=16)
-    p.add_argument("--first", type=int, default=8); p.add_argument("--most", type=int, default=32)
-    p.add_argument("--limit", type=float, default=.004, help="noise of a pixel above which it gets all lens rays")
-    p.add_argument("--views", help="folder that keeps the path traced views, to try other settings without Cycles")
-    p.add_argument("--report", default="report.json")
-    p.add_argument("--cycles-device")
-    a = p.parse_args(sys.argv[sys.argv.index("--") + 1:])
-    if a.out:
-        os.makedirs(a.out, exist_ok=True)
-    S = bpy.context.scene
-    r = S.render
-    if S.render.engine != "CYCLES" or S.camera.data.type != "PERSP" or r.use_motion_blur:
-        sys.exit("framethrift V2: needs Cycles, a perspective camera and no motion blur")
-    W, H = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
-    F = list(range(S.frame_start if a.start is None else a.start, (S.frame_end if a.end is None else a.end) + 1))
-    clock = Clock()
-    R = ft.Renderer(S, None)                                   # makes the scene Python reads agree with the one Cycles renders
-    shutil.rmtree(R.tmp, ignore_errors=True)
-    film = clock("read scene", Film, S, F)
-    E = clock("start engine", engine.Engine, W, H, S.cycles.filter_width)
+def parts(F, plan):
+    """Runs of frames that may share light: a cut, a material that changes or an object that appears ends one."""
+    cuts = {q["ilk"] for q in plan.get("parcalar", ())} | {f for k in ("malzeme", "kopus") for v in plan.get(k, {}).values() for f in v}
+    out = [[]]
+    for f in F:
+        if f in cuts and out[-1]:
+            out.append([])
+        out[-1].append(f)
+    return out
+
+
+class Lamps:
+    """Lamps that stay where they are and only change power or colour: L(t) = L_off + ratio(t) * (L_on - L_off), linear light."""
+
+    def __init__(self, S, plan):
+        self.groups = plan.get("isik_gruplari", [])
+        self.first = plan.get("ilk", 0)
+        self.steady = [n for g in self.groups for n in g["isiklar"]]
+        self.data = []
+        for g in self.groups:
+            for n in g["isiklar"]:                             # rendering reads the keyframes again, so they have to go
+                ob = S.objects[n]
+                ob.data = ob.data.copy()
+                ob.data.animation_data_clear()
+                self.data.append((g, ob.data, g["ref"][n]))
+
+    def set(self, on):
+        for g, d, ref in self.data:
+            p = max(ref)
+            d.color, d.energy = [x / p for x in ref], p / 2 ** getattr(d, "exposure", 0.) if g is on else 0.
+
+    def ratios(self, f):
+        return [g["oran"][f - self.first] for g in self.groups]
+
+
+def shot(a, clock, film, E, C, big, out, lamps):
+    S, F = film.S, film.frames
+    film.lit -= {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
     clock("BVH", E.still, *film.still)
-    if film.table:
-        clock("BVH", E.moving, *film.poses[F[0]])
+    clock("BVH", E.moving, *(film.poses[F[0]] if film.table else film.gather(None, None)))
     pick, left = clock("choose views", choose, E, film, a)
-    print(f"framethrift V2: {len(F)} frames, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}; "
-          f"path tracing {len(pick)} views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
-    big = round(W * a.scale), round(H * a.scale)
-    C = Cycles(S, big, round((a.samples or S.cycles.samples) / a.scale ** 2))      # sharper views for the same number of rays
-    E.table_from(*clock("view transform", C.table))
-    points = len(film.poses[F[0]][0]) * 3 if film.table else 0
-    V = E.allot(min(len(pick) * 3 + 2, len(F)), points, big)
+    print(f"framethrift V2: frames {F[0]} to {F[-1]}, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}, "
+          f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
+    V = E.allot(min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
     each, slot = [], {}
+
+    def light(f, g):
+        """g: -1 with the changing lamps off, otherwise that group alone added."""
+        lamps.set(lamps.groups[g] if g >= 0 else None)
+        kept = a.views and os.path.join(a.views, f"{f:04d}" + (f"-{g}" if lamps.groups else "") + ".npy")
+        if kept and os.path.exists(kept):
+            each.append(0.)
+            return np.load(kept)
+        t = time.perf_counter()
+        rgb = C.path_trace(clock)
+        each.append(round(time.perf_counter() - t, 3))
+        if kept:
+            os.makedirs(a.views, exist_ok=True)
+            np.save(kept, rgb.astype(np.float16))
+        return rgb
 
     def view(f):
         k = slot[f] = len(slot)
         clock("frame_set", S.frame_set, f)
-        t = time.perf_counter()
-        kept = a.views and os.path.join(a.views, f"{f:04d}.npy")
-        if kept and os.path.exists(kept):
-            rgb = np.load(kept)
-        else:
-            rgb = C.path_trace(clock)
-            if kept:
-                os.makedirs(a.views, exist_ok=True)
-                np.save(kept, rgb.astype(np.float16))
-        each.append(round(time.perf_counter() - t, 3))
+        base = light(f, -1)
         if film.table:
             E.pose(film.poses[f][0])
-        clock("store view", E.record, V, k, film.cams[f], rgb)
+        clock("store view", E.record, V, k, film.cams[f], base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
 
     for f in pick:
         view(f)
@@ -284,6 +310,7 @@ def main():
                 m = (p_ + q_) // 2
                 if film.table:
                     E.pose(film.poses[m][0])
+                E.lamps(V, lamps.ratios(m), [slot[p_], slot[q_]])
                 worst.append((clock("compare views", E.differ, V, film.cams[m], slot[p_], slot[q_], gain), p_, m, q_))
         checks += [(p_, q_, round(e, 5)) for e, p_, _, q_ in worst]
         todo = []
@@ -293,30 +320,80 @@ def main():
                 todo += [(p_, m), (m, q_)]
     pick = sorted(slot)
     engine.wp.synchronize()
-    prepared = time.time() - T0
-    out = Writer(a, W, H, r.fps)
-    rays, t_frames = [], []
+    rays, t_frames, moments = [], [], []
     for f in F:
         t = time.perf_counter()
         if film.table:
             clock("refit", E.pose, film.poses[f][0])
+        clock("lamps", E.lamps, V, lamps.ratios(f), range(len(pick)))
         after = next((i for i, q in enumerate(pick) if q >= f), len(pick) - 1)
         before = after if pick[after] <= f else max(after - 1, 0)
         near = [slot[pick[i]] for i in ([before] + ([after] if after != before else []))]
         rest = [slot[q] for q in sorted(pick, key=lambda q: abs(q - f)) if slot[q] not in near]
         blend = (f - pick[before]) / (pick[after] - pick[before]) if after != before and pick[before] <= f else 0.
-        rays.append(clock("frame", E.frame, V, film.cams[f], near + rest, blend, a.first, a.most, a.limit))
+        rays.append(clock("frame", E.frame, V, film.cams[f], near + rest, blend, a.first, a.most, a.limit, shutter=film.open.get(f)))
+        moments.append(E.moments if film.open else 1)
         x = clock("view transform and copy", lambda: E.shown().copy())
         t_frames.append(time.perf_counter() - t)
         clock("wait for the encoder", out.q.put, (f, x))
+    return dict(range=[F[0], F[-1]], views=pick, checks=checks, unseen=left, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
+
+
+def main():
+    p = argparse.ArgumentParser(prog="framethrift V2")
+    p.add_argument("--out", help="folder for raw frames (.npy, 8 bit), for measuring")
+    p.add_argument("--video"); p.add_argument("--nvenc", action="store_true")
+    p.add_argument("--start", type=int); p.add_argument("--end", type=int)
+    p.add_argument("--samples", type=int, help="samples of the path traced views, default as in the file")
+    p.add_argument("--scale", type=float, default=1.5, help="size of the views relative to the output; the samples are lowered to match")
+    p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves")
+    p.add_argument("--differ", type=float, default=.002, help="disagreement of neighbouring views above which another is made between them")
+    p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
+    p.add_argument("--candidates", type=int, default=16)
+    p.add_argument("--first", type=int, default=8); p.add_argument("--most", type=int, default=32)
+    p.add_argument("--limit", type=float, default=.004, help="noise of a pixel above which it gets all lens rays")
+    p.add_argument("--views", help="folder that keeps the path traced views, to try other settings without Cycles")
+    p.add_argument("--plan", help="what yonlendir.py says about the scene (JSON): lamps that only change power, cuts, changing materials")
+    p.add_argument("--report", default="report.json")
+    p.add_argument("--cycles-device")
+    a = p.parse_args(sys.argv[sys.argv.index("--") + 1:])
+    if a.out:
+        os.makedirs(a.out, exist_ok=True)
+    S = bpy.context.scene
+    r = S.render
+    if S.render.engine != "CYCLES" or S.camera.data.type != "PERSP":
+        sys.exit("framethrift V2: needs Cycles and a perspective camera")
+    W, H = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
+    F = list(range(S.frame_start if a.start is None else a.start, (S.frame_end if a.end is None else a.end) + 1))
+    clock = Clock()
+    R = ft.Renderer(S, None)                                   # makes the scene Python reads agree with the one Cycles renders
+    shutil.rmtree(R.tmp, ignore_errors=True)
+    plan = {}
+    if a.plan:
+        with open(a.plan, encoding="utf-8") as h:
+            plan = json.load(h)
+        if any(plan["katman"].values()):
+            print("framethrift V2: these need a layer of their own, V2 does not draw them right:", plan["katman"], flush=True)
+    E = clock("start engine", engine.Engine, W, H, S.cycles.filter_width)
+    blur = r.use_motion_blur
+    films = [clock("read scene", Film, S, q) for q in parts(F, plan)]
+    r.use_motion_blur = blur
+    big = round(W * a.scale), round(H * a.scale)
+    C = Cycles(S, big, round((a.samples or S.cycles.samples) / a.scale ** 2))      # sharper views for the same number of rays
+    E.table_from(*clock("view transform", C.table))
+    out = Writer(a, W, H, r.fps)
+    lamps = Lamps(S, plan)
+    logs = [shot(a, clock, film, E, C, big, out, lamps) for film in films]
     clock("wait for the encoder", out.close)
     shutil.rmtree(C.tmp, ignore_errors=True)
     total = time.time() - T0
     px = W * H
-    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, device=str(E.d), views=pick, checks=checks, unseen=left, view_seconds=each, seconds={k: round(v, 3) for k, v in clock.items()},
-               prepared=round(prepared, 3), frame_ms=dict(median=round(1e3 * float(np.median(t_frames)), 2), worst=round(1e3 * max(t_frames), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
+    t, rays, moments = ([x for q in logs for x in q[k]] for k in ("t", "rays", "moments"))
+    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "views", "checks", "unseen", "view_seconds", "moving", "lit")} for q in logs],
+               renders=sum(len(q["view_seconds"]) for q in logs), lamp_groups=len(lamps.groups), seconds={k: round(v, 3) for k, v in clock.items()},
+               frame_ms=dict(median=round(1e3 * float(np.median(t)), 2), worst=round(1e3 * max(t), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
                per_frame_ms=round(1e3 * total / len(F), 1), hard=round(float(np.mean([q[0] for q in rays])) / px, 4), harder=round(float(np.mean([q[1] for q in rays])) / px, 4),
-               rays_per_pixel=round(1 + float(np.mean([q[0] * a.first + q[1] * (a.most - a.first) for q in rays])) / px, 2), moving=len(film.table), lit=sorted(film.lit), triangles=film.tris)
+               rays_per_pixel=round(1 + float(np.mean([q[0] * a.first + q[1] * (a.most - a.first) for q in rays])) / px, 2), moments=[min(moments), max(moments)], triangles=max(q.tris for q in films))
     if E.d.is_cuda:
         rep["vram_used_mb"] = round((E.d.total_memory - E.d.free_memory) / 2 ** 20)
     with open(a.report, "w") as h:
