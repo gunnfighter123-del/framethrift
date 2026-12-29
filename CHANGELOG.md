@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0
+## 1.0.0 (2026-12-29)
 
 - Motion blur is supported. Moving edges are exposed from the real geometry, not blurred afterwards.
 - A Blender add-on: start, stop and continue from the Render properties.
