@@ -12,7 +12,7 @@ For every frame it
      failed, the frame is rendered in full and becomes a new key frame.
 Needs nothing but Blender (numpy is bundled).
 """
-import argparse, ctypes, importlib.util, json, math, os, platform, shutil, sys, tempfile, time, types
+import argparse, copy, ctypes, importlib.util, json, math, os, platform, shutil, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
 import bpy
 import numpy as np
@@ -159,6 +159,18 @@ def smoky(owner):
     return False
 
 
+def clear(material):
+    """Can one look through this material?"""
+    for n in material.node_tree.nodes if material and material.node_tree else ():
+        if n.type in ("BSDF_GLASS", "BSDF_REFRACTION", "BSDF_TRANSPARENT"):
+            return True
+        if n.type == "BSDF_PRINCIPLED":
+            t, a = n.inputs.get("Transmission Weight") or n.inputs.get("Transmission"), n.inputs["Alpha"]
+            if a.is_linked or a.default_value < 1 or t and (t.is_linked or t.default_value > 0):
+                return True
+    return False
+
+
 class Geometry:
     """World-space triangles of one frame, grouped by object instance."""
 
@@ -166,6 +178,7 @@ class Geometry:
         dg = bpy.context.evaluated_depsgraph_get()
         cache, parts, self.table, start = {}, [], {}, 0
         thick, self.smoke = {}, []             # corners of the boxes around smoke
+        self.clear = []                        # triangles one may look through, as (start, count)
         for inst in dg.object_instances:
             ob = inst.object
             if ob.name_full not in thick:
@@ -197,6 +210,8 @@ class Geometry:
             parts.append((soup @ m[:3, :3].T + m[:3, 3]).astype(np.float32))
             n = len(soup) // 3
             self.table[key] = (start, n)
+            if any(clear(q.material) for q in ob.material_slots):
+                self.clear.append((start, n))
             start += n
         self.tri = np.concatenate(parts).reshape(-1, 3, 3) if parts else np.zeros((0, 3, 3), np.float32)
 
@@ -499,6 +514,15 @@ class Frame:
         self.f, self.geo, self.M = f, Geometry(), R.camera()
         self.id, self.u, self.v = R.visibility(self.geo)
         self.locate()
+        self.through = None                    # the same frame without the things one can look through
+        if NATIVE and self.geo.clear and any((self.hit & (self.id >= a) & (self.id < a + n)).any() for a, n in self.geo.clear):
+            tri = self.geo.tri.copy()
+            for a, n in self.geo.clear:
+                tri[a:a + n] = 0                   # no area, nothing to see
+            t = self.through = copy.copy(self)
+            t.id, t.u, t.v = raster(tri, self.M, R.W, R.H)
+            t.locate()
+            t.behind = t.id != self.id
         self.img = self.look = None      # look: the image with the doubt of the audit as an extra channel
 
     def locate(self):
@@ -677,7 +701,7 @@ def outlines(img, T, A, B, limit, places):
     if len(px):
         t = (T.f - A.f) / (B.f - A.f)
         c, n = surfaces(T, [(A, 1 - t), (B, t)], px, places)
-        good = (n > .7) & (c[:, C] < limit)
+        good = (n > .7) & (c[:, C] < limit * .7)
         img.reshape(-1, C)[px[good]] = c[good, :C]
 
 
@@ -685,6 +709,16 @@ def combine(T, A, B, limit, places=None):
     H, W = T.id.shape
     t = (T.f - A.f) / (B.f - A.f)
     (ca, oa), (cb, ob) = pull(T, A), pull(T, B)
+    if T.through and A.through and B.through:
+        # What a window shows moves with the things behind it, what it mirrors does not, and lenses bend everything.
+        # Go by the key frames: where they agree better about the things behind, take those.
+        for K in (A, B):
+            K.through.img, K.through.look = K.img, K.look
+        (ca2, oa2), (cb2, ob2) = pull(T.through, A.through), pull(T.through, B.through)
+        apart = lambda a, b: box_blur(np.abs(tone(a) - tone(b)).max(2), 2)
+        other = T.through.behind & oa2 & ob2 & (~(oa & ob) | (apart(ca2, cb2) < apart(ca, cb)))
+        ca, cb = (np.where(other[..., None], x2, x) for x, x2 in ((ca, ca2), (cb, cb2)))
+        oa, ob = oa | other, ob | other
     img, hole, both = np.empty_like(ca), ~(oa | ob), oa & ob
 
     def blend(y):
