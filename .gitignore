@@ -3,3 +3,4 @@ __pycache__/
 /bench/out/
 /addon/framethrift/core/
 /addon/dist/
+__pycache__/

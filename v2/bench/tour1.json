@@ -1,0 +1,9 @@
+{"scenes": ["-b", "-P", "REPO/bench/scenes.py", "--", "WORK/sc"],
+ "prep-walk": ["-b", "-P", "REPO/v2/bench/prep.py", "--", "WORK/sc/walk.blend", "WORK/walk-dof.blend", "1920", "128", "1.4", "1", "25"],
+ "prep-mirror": ["-b", "-P", "REPO/v2/bench/prep.py", "--", "WORK/sc/mirror.blend", "WORK/mirror-dof.blend", "1920", "128", "1.4", "1", "25"],
+ "prep-chaos": ["-b", "-P", "REPO/v2/bench/prep.py", "--", "WORK/sc/chaos.blend", "WORK/chaos-dof.blend", "1920", "128", "1.4", "1", "25"],
+ "cost-walk": ["-b", "WORK/walk-dof.blend", "-P", "REPO/v2/bench/cost.py", "--", "WORK/cost-walk.json", "--cycles-device", "OPTIX"],
+ "v2-walk-warm": ["-b", "WORK/walk-dof.blend", "-P", "REPO/v2/render.py", "--", "--samples", "8", "--end", "3", "--report", "WORK/v2-warm.json", "--cycles-device", "OPTIX"],
+ "v2-walk": ["-b", "WORK/walk-dof.blend", "-P", "REPO/v2/render.py", "--", "--out", "WORK/walk-v2", "--report", "WORK/v2-walk.json", "--cycles-device", "OPTIX"],
+ "cost-mirror": ["-b", "WORK/mirror-dof.blend", "-P", "REPO/v2/bench/cost.py", "--", "WORK/cost-mirror.json", "--cycles-device", "OPTIX"],
+ "cost-chaos": ["-b", "WORK/chaos-dof.blend", "-P", "REPO/v2/bench/cost.py", "--", "WORK/cost-chaos.json", "--cycles-device", "OPTIX"]}
