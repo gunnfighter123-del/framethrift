@@ -4,13 +4,12 @@
     blender -b scene.blend -P framethrift.py -- --out frames/
 
 For every frame it
-  1. renders a 1-sample visibility buffer (triangle id + barycentrics), so each pixel knows exactly
-     which surface point it shows and where that point was in the neighbouring key frames,
+  1. finds out which surface point every pixel shows, and where that point was in the neighbouring key frames,
   2. pulls the colour from the two key frames,
   3. checks itself: occlusion test, disagreement between the two key frames, and a small
      low-resolution render of the real frame (the audit) that catches moving shadows, reflections and flashes,
-  4. path traces only the blocks that failed. If too much failed, the frame is rendered in full
-     and becomes a new key frame.
+  4. path traces only the cells that failed, through holes in a mask in front of the camera. If too much
+     failed, the frame is rendered in full and becomes a new key frame.
 Needs nothing but Blender (numpy is bundled).
 """
 import argparse, ctypes, json, math, os, platform, shutil, sys, tempfile, time
@@ -19,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = 3
+VERSION = "1.0.0"
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
