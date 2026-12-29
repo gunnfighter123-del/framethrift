@@ -12,7 +12,9 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md). The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0-rc2.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+
+**This is release candidate 2 of 1.0.** It passes its tests; the last speed measurement on a GPU and a few large scenes are still running.
 
 ## Results
 
