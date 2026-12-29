@@ -134,6 +134,7 @@ class Fake(ft.Job):
         self.made, self.full_times, self.log, self.overhead, self.t_full = [], [], [], 0, 1e9
         self.R = type("R", (), dict(spent={}, tmp="/nonexistent", seeking=0., hook=print))()
 
+    def sort_out(self): pass
     def exists(self, f): return f in self.done
     def frame(self, f): return type("F", (), dict(f=f))()
     def key(self, f, F=None, kind="key"): self.made.append(f); return F or self.frame(f)

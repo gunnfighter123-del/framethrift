@@ -290,6 +290,78 @@ class Render(unittest.TestCase):
         o.modifiers.new("n", "NODES").node_group = g
         self.check()
 
+    # ---- many small moving things, rendered on their own
+
+    def dust(self, n=40, glow=3.):
+        rng = np.random.default_rng(3)
+        mats = material("dust", (.8, .8, .8)), material("spark", (1, .4, .1), emit=glow)
+        for i in range(n):
+            x, y, z = rng.uniform((-1.5, 1.2, .1), (1.5, 5, 2.2))
+            o = cube(f"dust{i}", (x, y, z), (.05, .05, .05), mats[i % 2])
+            key(o, "location", (x, y, z), (x + rng.uniform(-.8, .8), y, z + rng.uniform(-.8, .8)))
+
+    def sprinkled(self, **k):
+        self.check(**k)
+        with open(self.dir + "/tool/report.json") as h:
+            self.assertGreater(json.load(h)["seconds"]["specks"], 0, "the dust was not rendered on its own")
+
+    def test_dust(self):
+        world()
+        self.dust()
+        self.sprinkled()
+
+    def test_dust_with_transparent_film_and_depth_of_field(self):
+        s = world()
+        s.render.film_transparent = True
+        bpy.data.objects.remove(bpy.data.objects["back"])
+        d = s.camera.data.dof
+        d.use_dof, d.focus_distance, d.aperture_fstop = True, 4., 1.
+        self.dust()
+        self.sprinkled(reuse=not s.render.use_motion_blur)     # with motion blur little is reused on transparent film, dust or not
+
+    def test_dust_and_resume(self):
+        world()
+        self.dust()
+        self.sprinkled()
+        for f in (3, 4, 9):
+            os.remove(f"{self.dir}/tool/{f:04d}.png")
+        bpy.ops.wm.open_mainfile(filepath=self.dir + "/scene.blend")
+        self.tool("--resume")
+        self.assertLess(worst(self.dir + "/tool", self.dir + "/full")[0], LIMIT)
+
+    def test_moving_instances_on_a_visible_object(self):
+        world()
+        o = cube("scatter", (0, 3.2, .3), (2.6, .1, .8), material("yellow", (.7, .6, .1)))
+        g = bpy.data.node_groups.new("scatter", "GeometryNodeTree")
+        for d in ("INPUT", "OUTPUT"):
+            g.interface.new_socket("Geometry", in_out=d, socket_type="NodeSocketGeometry")
+        N, L = g.nodes, g.links
+        a, z, p, i, c, t, m, v, j = (N.new(x) for x in ("NodeGroupInput", "NodeGroupOutput", "GeometryNodeDistributePointsOnFaces", "GeometryNodeInstanceOnPoints", "GeometryNodeMeshCube",
+                                                        "GeometryNodeInputSceneTime", "GeometryNodeTranslateInstances", "ShaderNodeCombineXYZ", "GeometryNodeJoinGeometry"))
+        c.inputs["Size"].default_value = (.05, .05, .05)
+        p.inputs["Density"].default_value = 12
+        L.new(a.outputs[0], p.inputs[0]); L.new(p.outputs["Points"], i.inputs["Points"]); L.new(c.outputs[0], i.inputs["Instance"]); L.new(i.outputs[0], m.inputs[0])
+        L.new(t.outputs["Seconds"], v.inputs["Z"]); L.new(v.outputs[0], m.inputs["Translation"])
+        L.new(m.outputs[0], j.inputs[0]); L.new(a.outputs[0], j.inputs[0]); L.new(j.outputs[0], z.inputs[0])
+        o.modifiers.new("n", "NODES").node_group = g
+        self.sprinkled(reuse=False)
+
+    def test_dark_gradient_has_no_bands(self):
+        """The scene asks for dithering, so the picture must not consist of flat steps."""
+        s = world()
+        s.render.dither_intensity = 1
+        path = self.dir + "/a.png"
+        R = ft.Renderer(s, None)
+        img = np.ones((R.H, R.W, 4), np.float32)
+        img[..., :3] = np.linspace(.002, .004, R.W)[None, :, None]
+        R.save(img, path)
+        got, want = load(path)[..., 0], np.linspace(.002, .004, R.W) * 12.92 * 255
+        self.assertLess(np.abs(got.mean(0) - want)[:int(R.W * .5)].max(), .25)
+        self.assertGreater(got.std(0).mean(), .15)
+        s.render.dither_intensity = 0
+        R.save(img, path)
+        self.assertEqual(load(path)[..., 0].std(0).max(), 0)
+
     def test_displaced_material(self):
         world()
         m = material("bumps", (.7, .65, .6))

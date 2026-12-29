@@ -252,7 +252,7 @@ def specks(R, frames):
             m, box = np.array(inst.matrix_world), np.array(ob.bound_box)
             mid = m @ [*box.mean(0), 1]
             x, y, _, z = M @ mid
-            key = ob.name_full, tuple(inst.persistent_id) if inst.is_instance else ()
+            key = ob.name_full, inst.parent.name_full if inst.is_instance and inst.parent else "", tuple(inst.persistent_id) if inst.is_instance else ()
             there[key] = mid
             real[ob.original] = max(real.get(ob.original, 0), long := np.linalg.norm((box[6] - box[0]) @ m[:3, :3].T))
             if z > 0 and max(abs(x), abs(y)) < 1.1 * z:
@@ -550,7 +550,49 @@ class Renderer:
         r.resolution_x, r.resolution_y = self.W, self.H
         return px
 
+    def slope(self, x):
+        """How much the colour must change for one step of an 8-bit file, by way of the view transform of the scene."""
+        v, z = self.S.view_settings, self.S.display_settings
+        now = v.view_transform, v.look, v.exposure, v.gamma, z.display_device, v.use_curve_mapping
+        if getattr(self, "curve", (None,))[0] != now:
+            path, n = os.path.join(self.tmp, "ramp.png"), 2048
+            ramp = np.linspace(-16, 8, n).astype(np.float32)
+            im = bpy.data.images.new("ft ramp", n, 1, alpha=True, float_buffer=True)
+            px = np.ones((n, 4), np.float32)
+            px[:, :3] = 2. ** ramp[:, None]
+            im.pixels.foreach_set(px.ravel())
+            s = self.S.render.image_settings
+            s.file_format, s.color_mode, s.color_depth = "PNG", "RGB", "16"
+            im.save_render(path, scene=self.S)
+            bpy.data.images.remove(im)
+            im = bpy.data.images.load(path)
+            im.colorspace_settings.name = "Non-Color"
+            im.pixels.foreach_get(px := np.empty(n * 4, np.float32))
+            bpy.data.images.remove(im)
+            os.remove(path)
+            rise = np.gradient(box_blur(px.reshape(1, n, 4)[..., 1].copy(), 8)[0], 2. ** ramp)
+            self.curve = now, np.where(rise > 1e-4, 1 / 255 / np.maximum(rise, 1e-4), 0).astype(np.float32)
+        at = np.log2(np.maximum(x, 2. ** -16)) * (2047 / 24) + 16 * 2047 / 24
+        return self.curve[1][np.clip(at, 0, 2047).astype(np.int32)]
+
+    def dither(self, img):
+        """Noise of one step, always the same, so that dark gradients do not turn into bands. Blender does this for
+        its own renders, but not for pictures saved from Python."""
+        k = self.S.render.dither_intensity
+        if not k:
+            return img
+        if not hasattr(self, "noise"):
+            self.noise = np.random.default_rng(1).random((self.H, self.W, 3), np.float32) - .5
+        img = img.copy()
+
+        def some(y):
+            img[y, :, :3] += self.slope(img[y, :, :3]) * self.noise[y] * k * img[y, :, 3:]
+        self.slope(img[:1, :1, :3])
+        each(some, self.H)
+        return img
+
     def save(self, img, path):
+        img = self.dither(img)
         im = bpy.data.images.new("ft out", self.W, self.H, alpha=True, float_buffer=True)
         im.pixels.foreach_set(img[::-1].astype(np.float32).ravel())
         s = self.S.render.image_settings
@@ -953,6 +995,7 @@ def simulates(S):
 
 class Job:
     motion_blur, renderer = False, Renderer
+    waiting, t_specks = (), 0.                 # frames without their specks yet, seconds that adding them takes
 
     def __init__(self, args, seek=None):
         S = bpy.context.scene
@@ -982,7 +1025,6 @@ class Job:
         self.end = args.end if args.end is not None else S.frame_end
         self.log, self.shaded = [], 0.
         self.full_times, self.rejected, self.rest = [], 0, 0
-        self.waiting, self.t_specks = [], 0.
         os.makedirs(args.out, exist_ok=True)
         self.check_settings()
 
@@ -1016,9 +1058,17 @@ class Job:
 
     def out(self, F, how, share):
         if self.R.layer == "ground":
-            self.waiting.append((F.f, F.img, how, share))
+            self.waiting = [*self.waiting, (F.f, F.img, how, share)]
         else:
             self.write(F.f, F.img, how, share)
+
+    def sort_out(self):
+        """Look for specks before the first frame."""
+        ends = sorted({self.start, (self.start + self.end) // 2, self.end - 1} & set(range(self.start, self.end)))
+        self.R.specks = specks(self.R, [q for f in ends for q in (f, f + 1)]) if NATIVE else []
+        if self.R.specks:
+            print("framethrift: rendered on their own because they are many and small:", ", ".join(ob.name for ob in self.R.specks[:3]), "..." * (len(self.R.specks) > 3), flush=True)
+            self.R.show("ground")
 
     def sprinkle(self):
         """Render the specks of the finished frames and lay them over."""
@@ -1033,7 +1083,7 @@ class Job:
             self.t_specks = min(self.t_specks or took, took)
             a = np.clip(top[..., 3:], 0, 1)
             self.write(f, np.maximum(top, 0) + img * (1 - a), how, share)
-        self.waiting = []
+        self.waiting = ()
         self.R.show("ground")
 
     def go(self, f):
@@ -1206,11 +1256,7 @@ class Job:
             print("framethrift: playing the simulation nodes once from the start", flush=True)
             for f in range(min(self.R.S.frame_start, self.start), self.end + 1 + self.motion_blur):
                 self.R.S.frame_set(f)
-        ends = sorted({self.start, (self.start + self.end) // 2, self.end - 1} & set(range(self.start, self.end)))
-        self.R.specks = specks(self.R, [q for f in ends for q in (f, f + 1)]) if NATIVE else []
-        if self.R.specks:
-            print("framethrift: rendered on their own because they are many and small:", ", ".join(ob.name for ob in self.R.specks[:3]), "..." * (len(self.R.specks) > 3), flush=True)
-            self.R.show("ground")
+        self.sort_out()
         self.loop()
         self.sprinkle()
         n = self.end - self.start + 1
