@@ -24,6 +24,32 @@ class Core(unittest.TestCase):
             closed = ft.spread((~full(ft.opened(bad))).astype(np.float32), ft.BLUR) > 0
             self.assertTrue((m[closed & ~full(bad)] < 1e-6).all())
 
+    def test_light_of_one_key_frame_is_corrected_by_the_small_render(self):
+        rng = np.random.default_rng(5)
+        H, W, k = 160, 240, 4
+        obj = np.ones((H, W), np.int32)
+        obj[:, 120:] = 2
+        lone = np.zeros((H, W), bool)
+        lone[80:] = True
+        right = np.full((H, W, 4), .3, np.float32)
+        img = right.copy()
+        img[80:, :120, :3] *= .92                          # darker in the only key frame that saw it
+        small = ft.tone(right)[::k, ::k] + rng.normal(0, .01, (H // k, W // k, 3)).astype(np.float32)
+        before = img.copy()
+        left = ft.settle(img, small - ft.tone(ft.shrink(img, k)), obj, lone, k, .05)
+        self.assertLess(np.abs(img[88:, :120, :3] / .3 - 1).max(), .025)
+        np.testing.assert_array_equal(img[~lone], before[~lone])
+        self.assertLess(np.abs(img[80:, 120:, :3] / .3 - 1).max(), .02)      # the other thing was right already
+        self.assertLess(np.abs(left[22:, :30].mean()), .003)
+        bright = np.full((H, W, 4), 5, np.float32)
+        ft.settle(bright, np.zeros((H // k, W // k, 3), np.float32), obj, lone, k, .05)
+        self.assertEqual(bright.min(), 5)
+        ft.VIEW[:] = 2., 16.
+        try:
+            np.testing.assert_allclose(ft.untone(ft.tone(np.array([[0., .3, 5.]], np.float32))), [[0, .3, 5]], rtol=1e-4)
+        finally:
+            ft.VIEW[:] = 1., 1.
+
     def test_spread_is_a_moving_maximum(self):
         x = np.random.default_rng(2).random((9, 14), np.float32)
         want = np.array([[x[max(0, i - 2):i + 3, max(0, j - 2):j + 3].max() for j in range(14)] for i in range(9)])

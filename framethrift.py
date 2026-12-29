@@ -75,6 +75,11 @@ def each(fn, H):
     list(POOL.map(fn, bands(H)))
 
 
+def untone(t):
+    """The way back from tone()."""
+    return np.where(t > 1, np.exp(2 * np.minimum(t, 9) - 2), np.maximum(t, 0) ** 2).astype(np.float32) / VIEW[0]
+
+
 def tone(c):
     """Perceptual-ish space in which errors are measured: a square root that turns into a logarithm above white."""
     x = np.clip(c[..., :3] * VIEW[0], 0, VIEW[1])
@@ -918,18 +923,7 @@ def combine(T, A, B, limit, places=None):
         img[y] = a * wa + b * (1 - wa)
     each(blend, H)
     seen = both.astype(np.float32)
-    # where only one key frame saw the surface, its lighting is that key's, not this frame's:
-    # borrow the brightness change measured on neighbouring pixels that both saw
-    alone = [(one, c) for one, c in ((oa & ~ob, ca), (ob & ~oa, cb)) if one.any()]
-    if both.any() and alone:
-        lit = lambda c: c[..., :3] * seen[..., None]
-        share, light, *keys = blurs([(q, r) for q in (seen, lit(img), *(lit(c) for _, c in alone)) for r in (64, 16)], 2)
-        for (one, c), key in zip(alone, keys):
-            gain = np.ones((int(one.sum()), 3), np.float32)
-            for m, now, then in zip(share, light, key):
-                near = np.clip(m[one] / .1, 0, 1)[:, None]        # fades out, a step would show as a line
-                gain = gain * (1 - near) + now[one] / np.maximum(then[one], 1e-6) * near
-            img[one, :3] = c[one, :3] * np.clip(gain, .25, 4)
+    T.lone = oa ^ ob                                # its lighting is that of one key frame, see settle()
     a, b, d = (np.empty((H, W, 3), np.float32) for _ in range(3))
 
     def tones(y):
@@ -1010,6 +1004,39 @@ def clouds(F, W, H):
         x0, x1, y0, y1 = (int(np.clip(k, 0, 1 << 20)) for k in (x.min() - 1, x.max() + 2, y.min() - 1, y.max() + 2))
         out[y0:y1, x0:x1] = True
     return out
+
+
+def settle(img, d, obj, lone, k, limit):
+    """Where only one key frame saw a surface, its light is that key's, not this frame's. The small render knows this
+    frame's light but is noisy, so take the mean of its difference d, in tones, over the same object nearby.
+    Changes img and returns the difference that is left."""
+    W, (h, w), rad = lone.shape[1], d.shape[:2], max(2, 64 // k)
+    at = np.ix_(np.minimum(np.arange(h) * k + k // 2, lone.shape[0] - 1), np.minimum(np.arange(w) * k + k // 2, W - 1))
+    o, l, d = obj[at], lone[at], d.copy()
+    fine = np.abs(d).max(2) < limit * 2.4                      # an outline or a stray bright sample says nothing about light
+    flat = img.reshape(-1, img.shape[2])
+    names, count = np.unique(o[l], return_counts=True)
+    for name in names[count >= 1024 // k ** 2]:
+        own = o == name
+        y, x = np.nonzero(own & l)
+        z = np.s_[max(0, y.min() - rad):y.max() + rad + 1, max(0, x.min() - rad):x.max() + rad + 1]
+        good = (own & l & fine)[z].astype(np.float32)
+        n = box_blur(good, rad)
+        low = box_blur(d[z] * good[..., None], rad) / np.maximum(n, 1e-6)[..., None]
+        # detail that moved, as in a mirror, scatters around its mean, light does not
+        power = box_blur((d[z] ** 2).sum(2) * good, rad) / np.maximum(n, 1e-6)
+        mean = (low ** 2).sum(2)
+        sure = mean / np.maximum(mean + .3 * np.maximum(power - mean, 0), 1e-12)
+        low = np.clip(low, -limit * .6, limit * .6) * (np.minimum(n * 4, 1) * sure)[..., None]
+        y0, x0 = z[0].start, z[1].start
+        big = np.s_[y0 * k:(y0 + len(n)) * k + k, x0 * k:(x0 + n.shape[1]) * k + k]
+        py, px = np.nonzero(lone[big] & (obj[big] == name))
+        g = sample(low, (px + .5) / k - .5, (py + .5) / k - .5)
+        spot = (py + y0 * k) * W + px + x0 * k
+        t = tone(flat[spot, :3])
+        flat[spot, :3] += untone(t + g) - untone(t)             # tone() clips, the picture must not
+        d[z] -= low * (own & l)[z][..., None]
+    return d
 
 
 def judge(d, doubt, limit, enlarge):
@@ -1251,7 +1278,10 @@ class Job:
         F.img = img[..., :4]
         bad = cells(hole, .04) | cells(moved, .08) | clouds(F, R.W, R.H)
         if a.audit:
-            bad |= judge(self.compare(F), img[..., 4], a.threshold * .6, self.enlarge)
+            d = self.compare(F)
+            if getattr(F, "lone", None) is not None:
+                d = self.timed("audit", settle, F.img, d, F.obj, F.lone, a.audit, a.threshold)
+            bad |= judge(d, img[..., 4], a.threshold * .6, self.enlarge)
         return bad, float(opened(bad).mean())
 
     def compare(self, F):

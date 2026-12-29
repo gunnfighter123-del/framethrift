@@ -79,6 +79,8 @@ We have not made these comparisons on a GPU.
 2. **Reuse.** The colour is read from the key frame before and the key frame after, and blended.
    - *Outlines.* An edge moves by a fraction of a pixel, so its old pixels do not fit. Edges are drawn again from the geometry with the colours of the surfaces on both sides, but only where the same recipe reproduces the key frames themselves, and not in shots that are mostly out of focus.
    - *Glass.* What one sees through a window moves with the things behind it. Leaves, hair and other cards with a drawn outline do not count as windows. Both possibilities are tried, and the one on which the key frames agree better is taken. Where that would lose a highlight on the glass, the spot is path traced.
+   - *Blurred edges.* The soft edge of a thing in front lies on the wall behind it, but does not move with the wall. Such pixels are not reused.
+   - *Light.* Where only one key frame saw a surface, the colour also carries the light of that moment. The audit below shows how bright the surface is now, and the mean difference over the same object nearby is made up for.
 3. **Self-check.** A cell of 8x8 pixels is rejected when
    - its surface was hidden or outside the picture in both key frames,
    - the two key frames disagree about its detail (reflections, glass, shadow edges),

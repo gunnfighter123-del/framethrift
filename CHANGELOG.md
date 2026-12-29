@@ -2,10 +2,11 @@
 
 ## 1.3.1 (2026-12-29)
 
-- Fixed: a thing that came near the camera quickly could leave a faint frame of its own edge on the wall behind it, above all while the focus was being pulled. In two shots of our own film the number of visibly wrong blocks fell from 93 to 83 and from 37 to 33, and the frame is gone from the frames we looked at. The path traced share went from 43 to 46 % in one shot and from 40 to 37 % in the other; our still room and glass scenes take as long as before.
-- Fixed: where only one key frame shows a surface, its brightness correction ended abruptly, which could draw a thin line across an even area.
+- Fixed: a thing that came near the camera quickly could leave a faint frame of its own edge on the wall behind it, above all while the focus was being pulled.
+- Fixed: faint blocks and lines on even areas that only one of the two key frames shows. Their brightness was guessed from the surroundings; now it is measured with the small render that checks the frame anyway.
+- In two shots of our own film the number of visibly wrong 8x8 blocks per frame fell from 93 to 57 and from 37 to 20, with 44 % of the pixels path traced instead of 43 % and 36 % instead of 40 %. Our still room, glass and television scenes stayed the same; the mirror scene lost 0.1 dB.
 - Scripts that replace `Renderer.seek` get the exposure of the scene too. Without it the error check of a brightened dark scene was too lax.
-- Two more tests.
+- Three more tests.
 
 ## 1.3.0 (2026-12-29)
 
