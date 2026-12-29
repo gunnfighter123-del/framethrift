@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Runs jobs one after the other on a warm consumer PC: BLENDER_PYTHON rtx.py WORKDIR BLENDER JOBS.json
-Waits until the card has cooled, records temperature, memory and paging, stops a job that overheats. Never touches other programs."""
+Waits until the card has cooled, records temperature, memory and paging, stops a job that overheats. Never touches other programs. Starts nothing while the card is busy
+or when WORKDIR/STOP exists; run it again and it goes on after the last finished job."""
 import ctypes, json, os, subprocess, sys, threading, time
 work, blender, jobs = sys.argv[1:4]
 os.makedirs(work, exist_ok=True)
@@ -27,6 +28,13 @@ for name, args in json.load(open(jobs)).items():
     args = [q.replace("REPO", REPO).replace("WORK", os.path.abspath(work)) for q in args]
     if name in done:
         continue
+    if os.path.exists(os.path.join(work, "STOP")):
+        print("STOP found"); break
+    use = []
+    for i in range(10):
+        use.append(card()[2]); time.sleep(1)
+    if sorted(use)[5] > 25:
+        print("card is busy with something else", use); break
     t = time.time()
     while card()[0] > 62 and time.time() - t < 240:
         time.sleep(5)
