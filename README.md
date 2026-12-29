@@ -16,7 +16,16 @@ There is nothing to install besides Blender. If you prefer buttons, use the [add
 
 ## Results
 
-@@GPU@@
+### On a GPU
+
+RTX 3060, OptiX, Windows, Blender 4.5.10, a camera walk of 25 frames at 1920x1080. One run each, by an earlier version of this code, with denoising on the CPU in both renders.
+
+| Samples | Full render | framethrift | Speed |
+|---|---|---|---|
+| 128 | 375 s | 241 s | **1.6x** |
+| 32 | 255 s | 178 s | **1.4x** |
+
+Blender denoised on the CPU here because no GPU was chosen in its preferences, and that took about half of every frame, reused or not. framethrift now moves denoising to the GPU. That speeds up a plain render too: 14.5 s per frame became 7.7 s. **So the table does not tell you the gain over a render that already denoises on the GPU. That measurement is running now.** Small, cheap frames gain little: 1.2x at 640x360 with 32 samples.
 
 ### On a CPU
 
