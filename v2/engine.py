@@ -493,14 +493,14 @@ def k_doubt(a: wp.array(dtype=wp.vec4, ndim=2), n: wp.array(dtype=wp.int32)):
 
 
 @wp.kernel
-def k_show(a: wp.array(dtype=wp.vec4, ndim=2), lut: wp.array(dtype=wp.vec3, ndim=3), lo: wp.float32, hi: wp.float32, out: wp.array(dtype=wp.uint8, ndim=3)):
+def k_show(a: wp.array(dtype=wp.vec4, ndim=2), lut: wp.array(dtype=wp.vec3, ndim=3), lo: wp.float32, hi: wp.float32, gain: wp.float32, out: wp.array(dtype=wp.uint8, ndim=3)):
     """The view transform of Blender, baked into a table with logarithmic axes."""
     y, x = wp.tid()
     n = lut.shape[0]
     p = a[y, x]
     t = wp.vec3(0.0)
     for c in range(3):
-        t[c] = wp.clamp((wp.log2(wp.max(p[c], 0.0) + lo) - wp.log2(lo)) / (wp.log2(hi + lo) - wp.log2(lo)), 0.0, 1.0) * float(n - 1)
+        t[c] = wp.clamp((wp.log2(wp.max(p[c], 0.0) * gain + lo) - wp.log2(lo)) / (wp.log2(hi + lo) - wp.log2(lo)), 0.0, 1.0) * float(n - 1)
     r = wp.min(int(t[0]), n - 2)
     g = wp.min(int(t[1]), n - 2)
     b = wp.min(int(t[2]), n - 2)
@@ -768,7 +768,7 @@ class Engine:
         x[..., :3] = rgb[..., :3]
         wp.copy(self.out, wp.array(x, dtype=wp.vec4, device=self.d))
 
-    def shown(self):
+    def shown(self, gain=1.):
         """The frame as bytes, through the view transform."""
-        wp.launch(k_show, (self.H, self.W), [self.out, self.lut, self.lo, self.hi, self.byte], device=self.d)
+        wp.launch(k_show, (self.H, self.W), [self.out, self.lut, self.lo, self.hi, gain, self.byte], device=self.d)
         return self.byte.numpy()

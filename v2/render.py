@@ -115,7 +115,7 @@ class Film:
         self.corners, self.follow, self.known = {}, set(), -1
         heard = bpy.app.handlers.depsgraph_update_post if hook else bpy.app.handlers.frame_change_post
         heard.append(note)
-        gain = S.view_settings.exposure
+        self.expo = {}
         self.cams, self.open, r = {}, {}, S.render             # open: cameras and moving triangles through the shutter
         half = r.motion_blur_shutter / 2 if r.use_motion_blur else 0
         mid = dict(CENTER=0, START=half, END=-half)[r.motion_blur_position]
@@ -126,8 +126,7 @@ class Film:
             there[f] = self.away()
             for n in self.lit:
                 state.setdefault(n, {})[f] = self.look(n)
-            if abs(S.view_settings.exposure - gain) > 1e-6:
-                sys.exit("framethrift V2: the exposure changes during the shot; not supported yet")
+            self.expo[f] = S.view_settings.exposure
             if half:
                 shut[f] = []
                 for t in (f + mid - half, f + mid, f + mid + half):
@@ -481,6 +480,7 @@ class Cycles:
 
     def table(self, n=48, lo=2. ** -10, hi=64.):
         """The view transform as a table, by sending a chart through Blender once."""
+        self.expo = self.S.view_settings.exposure              # frames with another exposure are scaled to this one first
         x = 2 ** (np.linspace(0, 1, n) * (np.log2(hi + lo) - np.log2(lo)) + np.log2(lo)) - lo
         r, g, b = np.meshgrid(x, x, x, indexing="ij")
         im = bpy.data.images.new("chart", n * n, n, float_buffer=True, alpha=True)
@@ -625,7 +625,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
     pick, left = clock("choose views", choose, E, film, a)
     print(f"framethrift V2: frames {F[0]} to {F[-1]}, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}, "
           f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
-    planned, gain, log, probes = not lamps.groups, 2. ** S.view_settings.exposure, [], []
+    planned, gain, log, probes = not lamps.groups, 2. ** max(film.expo.values()), [], []
     if planned:
         work, log, probes = clock("plan", *((plan, E, C, clock, film, a, pick, big, gain) if a.partial else (plan_whole, E, C, clock, film, a, pick, big, gain, lamps)))
         # what V2 is going to cost, as samples per frame of a plain render that takes as long
@@ -639,7 +639,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
                 t = time.perf_counter()
                 clock("frame_set", film.seek, f)
                 E.show(clock("plain", C.plain, clock, n))
-                out.q.put((f, clock("view transform and copy", lambda: E.shown().copy())))
+                out.q.put((f, clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())))
                 t_frames.append(time.perf_counter() - t)
             return dict(range=[F[0], F[-1]], method="cycles", same=round(same, 1), views=[], share={}, checks=log, probes=probes, unseen=left, doubt=[0], view_seconds=[], moving=len(film.table), lit=sorted(film.lit), rays=[(0, 0)] * len(F), t=t_frames, moments=[1])
     V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
@@ -713,7 +713,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
         rays.append(clock("frame", E.frame, V, film.cams[f], list(slot), f, a.first, a.most, a.limit, shutter=film.open.get(f)))
         doubt.append(round(E.doubt / (E.W * E.H), 6))
         moments.append(E.moments if film.open else 1)
-        x = clock("view transform and copy", lambda: E.shown().copy())
+        x = clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())
         t_frames.append(time.perf_counter() - t)
         clock("wait for the encoder", out.q.put, (f, x))
     return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)

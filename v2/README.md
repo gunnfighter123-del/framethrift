@@ -127,8 +127,7 @@ A first start compiles the kernels, about 45 s once. Highest temperature 83 degr
 
 ## Not handled
 
-Hair, volumes, displacement, transparency, objects that appear or change their number of faces, exposure that
-changes during a shot. A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
+Hair, volumes, displacement, transparency, objects that appear or change their number of faces. A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
 views and that they agree about is missed.
 
 ## Next
