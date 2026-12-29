@@ -661,18 +661,19 @@ def outlines(img, T, A, B, limit, places):
     """Smooth the outlines of objects anew. A pixel on an outline mixes two surfaces, and the mix of a key frame is not
     the mix of this frame. So see which surfaces are behind several spots of the pixel, and average their colours.
     The key frames show where that works: there the right answer is known."""
-    C = img.shape[2]
+    C, near = img.shape[2], lambda F: np.flatnonzero(box_blur(F.mix.astype(np.float32), 1) > 0)      # the filter reaches one pixel further
     for K in (A, B):
         if getattr(K, "layers", None) is None or K.layers.shape[2] != C + 1:
             look = K.img if K.look is None else K.look
             K.layers = np.ascontiguousarray(np.dstack([look, np.zeros(K.mix.shape)]), np.float32)
-            px = np.flatnonzero(K.mix)
+            px = near(K)
             if len(px):
                 c, n = surfaces(K, [(K, 1)], px, places)
                 off = np.zeros(K.mix.shape, np.float32)
                 off.ravel()[px] = np.where(n > .7, np.abs(tone(c[:, None, :3]) - tone(look.reshape(-1, C)[px][:, None, :3])).max((1, 2)), 1)
                 K.layers[..., C] = spread(off, 2)
-    px = np.flatnonzero(T.mix & ~T.soft)
+    px = near(T)
+    px = px[~T.soft.ravel()[px]]
     if len(px):
         t = (T.f - A.f) / (B.f - A.f)
         c, n = surfaces(T, [(A, 1 - t), (B, t)], px, places)
