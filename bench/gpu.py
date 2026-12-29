@@ -10,7 +10,7 @@ p = argparse.ArgumentParser()
 # the 25 frames are rendered twice in full (two seeds) and once per tool
 p.add_argument("out"); p.add_argument("--tool", nargs="*", default=[os.path.join(HERE, "..", "framethrift.py")])
 p.add_argument("--size", type=int, default=1080, help="long side; the scenes are 16:9"); p.add_argument("--samples", type=int, default=64)
-p.add_argument("--device", default="OPTIX"); p.add_argument("--scenes", default="walk,mirror")
+p.add_argument("--device", default="OPTIX"); p.add_argument("--cpu-denoise", action="store_true", help="full renders denoise on the CPU, as a new Blender file does"); p.add_argument("--scenes", default="walk,mirror")
 a = p.parse_args(sys.argv[sys.argv.index("--") + 1:]); out = os.path.abspath(a.out); os.makedirs(out, exist_ok=True)
 BLENDER = os.environ.get("BLENDER") or bpy.app.binary_path
 
@@ -34,6 +34,7 @@ for s in a.scenes.split(","):
     blend = f"{out}/{s}-{W}.blend"
     bpy.ops.wm.open_mainfile(filepath=f"{out}/{s}.blend"); S = bpy.context.scene
     S.render.resolution_x, S.render.resolution_y, S.cycles.samples = W, H, a.samples; S.cycles.device = "CPU" if a.device == "CPU" else "GPU"
+    if a.device != "CPU": S.cycles.denoising_use_gpu = not a.cpu_denoise      # full renders and framethrift alike
     bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True)
     for seed in (0, 1): run(blend, "-P", os.path.join(HERE, "reference.py"), "--", f"{out}/{s}-full{seed}", str(seed), *(["1"] + dev))
     t = json.load(open(f"{out}/{s}-full0/time.json")); full = t["total"]; other = psnr(f"{out}/{s}-full1", f"{out}/{s}-full0")

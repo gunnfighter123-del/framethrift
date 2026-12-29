@@ -217,6 +217,11 @@ class Renderer:
         r.use_file_extension = True
         r.use_border = r.use_crop_to_border = False
         self.view = r.image_settings.file_format, r.image_settings.color_depth
+        c = scene.cycles
+        if c.device == "GPU" and c.use_denoising and c.denoiser == "OPENIMAGEDENOISE" and not getattr(c, "denoising_use_gpu", True):
+            # the same denoiser, but on the CPU it can take longer than all the light transport of a 1080p frame
+            print("framethrift: denoising on the GPU instead of the CPU", flush=True)
+            c.denoising_use_gpu = True
         self.W = r.resolution_x * r.resolution_percentage // 100
         self.H = r.resolution_y * r.resolution_percentage // 100
         r.resolution_x, r.resolution_y, r.resolution_percentage = self.W, self.H, 100
