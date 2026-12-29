@@ -2,7 +2,7 @@
 """framethrift V2 prototype: blender -b scene.blend -P v2/render.py -- --out frames/ [--video out.mp4]
 Cycles path traces a few sharp views, engine.py makes every output frame out of them on the GPU. Experimental:
 hair, volumes, displacement, transparency and objects that appear or disappear are not handled. See v2/README.md."""
-import argparse, json, os, queue, shutil, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, os, queue, shutil, subprocess, sys, tempfile, threading, time
 T0 = time.time()
 HERE = os.path.dirname(os.path.abspath(__file__))
 if os.environ.get("FT2_PACKAGES"):
@@ -12,6 +12,79 @@ import bpy
 import numpy as np
 import framethrift as ft
 import engine
+
+
+def fingerprint(S, film, f, g, box):
+    """Everything a stored view depends on, as posed now. A view made from anything else is never used again."""
+    h = hashlib.sha256()
+    put = lambda *q: h.update(repr(q).encode())
+    seen = set()
+
+    def props(o, depth=0):
+        for p in o.bl_rna.properties:
+            if p.identifier in ("rna_type", "name", "select", "session_uid", "users", "is_evaluated", "is_updated", "is_updated_data", "location", "location_absolute", "dimensions", "width", "height", "filepath", "frame_current", "frame_current_final", "frame_float", "frame_subframe", "frame_start", "frame_end") and not isinstance(o, bpy.types.Object):
+                continue
+            if p.type in ("POINTER", "COLLECTION"):
+                q = getattr(o, p.identifier, None)
+                if depth < 2 and p.type == "POINTER" and isinstance(q, (bpy.types.ColorRamp, bpy.types.CurveMapping)):
+                    props(q, depth + 1)
+                elif p.type == "COLLECTION" and isinstance(o, (bpy.types.ColorRamp, bpy.types.CurveMapping, bpy.types.CurveMap)):
+                    for e in q:
+                        props(e, depth + 1)
+                continue
+            v = getattr(o, p.identifier, None)
+            put(p.identifier, tuple(v) if getattr(p, "is_array", False) else v)
+
+    def tree(t):
+        if not t or t.as_pointer() in seen:
+            return
+        seen.add(t.as_pointer())
+        for n in t.nodes:
+            put(n.name, n.bl_idname)
+            props(n)
+            for i in n.inputs:
+                v = getattr(i, "default_value", None)
+                put(tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else v if isinstance(v, (int, float, str, bool)) else None)
+            im = getattr(n, "image", None)
+            if im:
+                k = im.as_pointer()
+                if k not in PICTURES:
+                    px = np.empty(len(im.pixels), np.float32)
+                    im.pixels.foreach_get(px)
+                    PICTURES[k] = hashlib.sha256(px.tobytes()).hexdigest()
+                put(PICTURES[k], im.colorspace_settings.name)
+            tree(getattr(n, "node_tree", None))
+        for l in t.links:
+            put(l.from_node.name, l.from_socket.identifier, l.to_node.name, l.to_socket.identifier)
+    with open(os.path.join(HERE, "engine.py"), "rb") as x, open(os.path.join(HERE, "render.py"), "rb") as y:
+        h.update(x.read() + y.read())
+    put(bpy.app.version, g, box, sorted((k, np.asarray(v).tolist()) for k, v in film.cams[f].items()))
+    if not hasattr(film, "still_hash"):
+        film.still_hash = hashlib.sha256(film.still[0].tobytes()).hexdigest()
+    put(film.still_hash)
+    if film.table:
+        h.update(film.poses[f][0].tobytes())
+    r = S.render
+    put(r.resolution_x, r.resolution_y, r.resolution_percentage, r.film_transparent)
+    props(S.cycles)
+    for m in sorted(bpy.data.materials, key=lambda q: q.name_full):
+        put(m.name_full, m.use_nodes if bpy.app.version < (5, 0) else True)
+        tree(m.node_tree)
+    for o in sorted(S.objects, key=lambda q: q.name_full):
+        put(o.name_full, o.hide_render, o.visible_camera, o.visible_shadow, o.visible_diffuse, o.visible_glossy, [q.material.name_full if q.material else None for q in o.material_slots])
+        if o.type == "LIGHT":
+            put([list(q) for q in o.matrix_world])
+            props(o.data)
+            tree(o.data.node_tree)
+        elif not o.visible_camera or o.type == "VOLUME":       # not among the triangles, but it throws shadows
+            put([list(q) for q in o.matrix_world], o.data and o.data.name_full)
+    if S.world:
+        props(S.world)
+        tree(S.world.node_tree)
+    return h.hexdigest()[:20]
+
+
+PICTURES = {}
 
 
 class Clock(dict):
@@ -38,53 +111,53 @@ class Film:
                 elif isinstance(i, bpy.types.Light) or isinstance(i, bpy.types.Object) and i.type == "LIGHT" or isinstance(i, (bpy.types.Material, bpy.types.World)):
                     self.lit.add(i.original.name_full)
         self.seek(frames[0])
-        first = ft.Geometry()
+        self.first = first = ft.Geometry()
+        self.corners, self.follow, self.known = {}, set(), -1
         heard = bpy.app.handlers.depsgraph_update_post if hook else bpy.app.handlers.frame_change_post
         heard.append(note)
         gain = S.view_settings.exposure
         self.cams, self.open, r = {}, {}, S.render             # open: cameras and moving triangles through the shutter
         half = r.motion_blur_shutter / 2 if r.use_motion_blur else 0
         mid = dict(CENTER=0, START=half, END=-half)[r.motion_blur_position]
-        for f in frames:                                       # what moves has to be known before anything is stored
+        there, shut, state = {}, {}, {}
+        for f in frames:
             self.seek(f)
             self.cams[f] = self.camera()
+            there[f] = self.away()
+            for n in self.lit:
+                state.setdefault(n, {})[f] = self.look(n)
             if abs(S.view_settings.exposure - gain) > 1e-6:
                 sys.exit("framethrift V2: the exposure changes during the shot; not supported yet")
             if half:
-                cams = []
+                shut[f] = []
                 for t in (f + mid - half, f + mid, f + mid + half):
                     self.seek(t)
-                    cams.append(self.camera())
-                self.open[f] = cams, None
+                    shut[f].append((self.camera(), self.away()))
         heard.remove(note)
-        self.seek(frames[-1])
-        for ob in bpy.data.objects:                            # instances and children follow what changed
-            if ob.parent and ob.parent.name_full in self.changed or ob.instance_collection and any(q.name_full in self.changed for q in ob.instance_collection.all_objects):
-                self.changed.add(ob.name_full)
-        moves = lambda key: key[0] in self.changed or key[1] in self.changed
-        self.table = {k: v for k, v in first.table.items() if moves(k)}
-        still = {k: v for k, v in first.table.items() if not moves(k)}
-        self.poses = {}
-        if self.table:
-            for f in frames:
-                self.poses[f] = self.posed(f)
-                if half:
-                    self.open[f] = self.open[f][0], [self.posed(t)[0] if t != f else self.poses[f][0] for t in (f + mid - half, f + mid, f + mid + half)]
-            if not half:                                       # a script sets everything again, moved or not
-                keys, at, one = list(self.table), 0, self.poses[frames[0]][0]
-                stays = np.ones(len(one), bool)
-                for q, _ in self.poses.values():
-                    stays &= (q == one).all((1, 2))
-                for k in keys:
-                    n = self.table[k][1]
-                    if stays[at:at + n].all():
-                        still[k] = self.table.pop(k)
-                    else:
-                        stays[at:at + n] = False
-                    at += n
-                self.poses = {f: (q[~stays], ids[~stays]) for f, (q, ids) in self.poses.items()} if self.table else {}
-        self.still = self.gather(first, still)
+        self.lit = {n for n in self.lit if len(state.get(n, {})) < 2 or len(set(state[n].values())) > 1}
+        moves = set().union(*there.values(), *(q[1] for v in shut.values() for q in v))
+        self.table = {k: v for k, v in first.table.items() if k in moves}
+        base = {k: first.tri[s:s + n] for k, (s, n) in self.table.items()}
+        self.move_ids = np.concatenate([np.full(n, self.ids.setdefault(k, len(self.ids)), np.int32) for k, (_, n) in self.table.items()]) if self.table else np.zeros(0, np.int32)
+        put = lambda q: np.concatenate([q.get(k, base[k]) for k in base])
+        self.poses = {f: (put(q), self.move_ids) for f, q in there.items()} if self.table else {}
+        self.open = {f: ([c for c, _ in v], [put(q) for _, q in v] if self.table else None) for f, v in shut.items()}
+        self.still = self.gather(first, {k: v for k, v in first.table.items() if k not in moves})
         self.tris = len(first.tri)
+
+    def look(self, name):
+        """What a lamp, material or world is set to now. A script may set the same thing in every frame."""
+        num = lambda v: tuple(round(x, 6) if isinstance(x, float) else x for x in (tuple(v) if hasattr(v, "__len__") and not isinstance(v, str) else (v,)))
+        out = []
+        o = self.S.objects.get(name)
+        if o:
+            out += [num(q) for q in o.matrix_world]
+        for d in (bpy.data.lights.get(name), o and o.data, bpy.data.materials.get(name), bpy.data.worlds.get(name)):
+            if d:
+                out += [num(getattr(d, k)) for k in ("energy", "color", "size", "spot_size", "angle", "shadow_soft_size", "exposure") if hasattr(d, k)]
+                if getattr(d, "node_tree", None):
+                    out += [num(i.default_value) for n in d.node_tree.nodes for q in (n.inputs, n.outputs) for i in q if isinstance(getattr(i, "default_value", None), (int, float, bool)) or hasattr(getattr(i, "default_value", None), "__len__")]
+        return tuple(out)
 
     def seek(self, t):
         if self.hook:
@@ -93,16 +166,66 @@ class Film:
         else:
             self.S.frame_set(int(t // 1), subframe=t % 1)
 
+    def away(self):
+        """Triangles of every object that is not where it was in the first frame. Objects nobody touched are not read."""
+        if len(self.changed) != self.known:                    # instances and children follow what changed
+            self.known, self.follow, grew = len(self.changed), set(self.changed), True
+            while grew:
+                more = {ob.name_full for ob in bpy.data.objects if ob.name_full not in self.follow and (ob.parent and ob.parent.name_full in self.follow
+                        or ob.instance_collection and any(q.name_full in self.follow for q in ob.instance_collection.all_objects))}
+                self.follow |= more
+                grew = bool(more)
+        out, count = {}, 0
+        for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+            ob = inst.object
+            if ob.type not in ft.GEOMETRY or not ob.visible_camera or ob.hide_render:
+                continue
+            up = inst.parent.name_full if inst.is_instance and inst.parent else ""
+            key = (ob.name_full, up, tuple(inst.persistent_id) if inst.is_instance else ())
+            if key not in self.first.table:
+                if ob.type == "MESH" and not len(ob.data.polygons):
+                    continue
+                me = ob.to_mesh()
+                empty = me is None or not len(me.polygons)
+                ob.to_mesh_clear()
+                if empty:
+                    continue
+                self.stop()
+            count += 1
+            if key[0] not in self.follow and up not in self.follow:
+                continue
+            s, n = self.first.table[key]
+            me = ob.data if ob.type == "MESH" else ob.to_mesh()
+            if me is None:
+                self.stop()
+            co = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            ix = self.corners.get(key)
+            if ix is None or ix[1:] != (len(me.vertices), len(me.polygons)):
+                if ix:
+                    self.stop()
+                me.calc_loop_triangles()
+                q = np.empty(len(me.loop_triangles) * 3, np.int32)
+                me.loop_triangles.foreach_get("vertices", q)
+                ix = self.corners[key] = q, len(me.vertices), len(me.polygons)
+            if ob.type != "MESH":
+                ob.to_mesh_clear()
+            if len(ix[0]) != n * 3:
+                self.stop()
+            m = np.array(inst.matrix_world, np.float32)
+            tri = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)[ix[0]].reshape(-1, 3, 3)
+            if np.abs(tri - self.first.tri[s:s + n]).max() > 1e-6:
+                out[key] = tri
+        if count != len(self.first.table):
+            self.stop()
+        return out
+
+    def stop(self):
+        sys.exit("framethrift V2: an object appears, disappears or changes its number of faces; not supported yet")
+
     def lamp_data(self, names):
         """The light of a lamp has a name of its own, and animated lamps report it."""
         return {self.lamps[n] for n in names if n in self.lamps}
-
-    def posed(self, t):
-        self.seek(t)
-        g = ft.Geometry()
-        if any(g.table.get(k, (0, 0))[1] != n for k, (_, n) in self.table.items()):
-            sys.exit("framethrift V2: an object appears, disappears or changes its number of faces; not supported yet")
-        return self.gather(g, {k: g.table[k] for k in self.table})
 
     def gather(self, g, table):
         if not table:
@@ -125,44 +248,151 @@ class Film:
 
 
 def choose(E, film, a):
-    """Which frames to path trace: greedy, whichever adds most surface no other view has seen, at a small size.
-    Where things move or lights change, light has to be refreshed too, so there the distance is limited."""
+    """Which frames to path trace whole: greedy, whichever adds most surface no other view has seen, at a small size.
+    Views between them are up to between(). Returns the share of the picture that none of the chosen views saw."""
     F = film.frames
     n = len(F)
     size = max(E.W // 5, 64), max(E.H // 5, 36)
     cand = sorted({F[round(i)] for i in np.linspace(0, n - 1, min(n, a.candidates))})
-    alive = bool(film.table) or bool(film.lit)
     V = E.allot(1, len(film.table) and len(film.poses[F[0]][0]) * 3, size)
-    test = cand
     seen = {}
     for c in cand:
         if film.table:
             E.pose(film.poses[c][0])
         E.record(V, 0, film.cams[c])
-        for t in test:
+        for t in cand:
             if film.table:
                 E.pose(film.poses[t][0])
             seen[c, t] = np.packbits(E.covered(V, 0, film.cams[t], False))
     bits = lambda x: np.unpackbits(x).mean()
-    pick, done = [], {t: np.zeros_like(seen[cand[0], cand[0]]) for t in test}
+    pick = sorted({F[0], F[-1]})                               # every frame has a view on either side
+    done = {t: np.bitwise_or.reduce([seen[c, t] for c in pick]) for t in cand}
     while len(pick) < len(cand):
-        gain = {c: np.mean([bits(seen[c, t] & ~done[t]) for t in test]) for c in cand if c not in pick}
+        gain = {c: np.mean([bits(seen[c, t] & ~done[t]) for t in cand]) for c in cand if c not in pick}
         c = max(gain, key=gain.get)
-        if pick and gain[c] < a.gain:
+        if gain[c] < a.gain:
             break
         pick.append(c)
-        done = {t: done[t] | seen[c, t] for t in test}
-    left = 1 - np.mean([bits(q) for q in done.values()])
-    if len(F) > 1:
-        pick = sorted(set(pick) | {F[0], F[-1]})
-    if alive:
-        i = 0
+        done = {t: done[t] | seen[c, t] for t in cand}
+    left = 1 - np.mean([bits(q) for q in done.values()])       # after the ends were added
+    if not a.partial and (film.table or film.lit):
+        pick, i = sorted(pick), 0
         while i < len(pick) - 1:
             if pick[i + 1] - pick[i] > a.gap:
                 k = -(-(pick[i + 1] - pick[i]) // a.gap)
                 pick[i + 1:i + 1] = [round(pick[i] + (pick[i + 1] - pick[i]) * j / k) for j in range(1, k)]
             i += 1
     return sorted(pick), float(left)
+
+
+def rectangles(need, size, a):
+    """Boxes around the tiles that need light, merged while one box is cheaper than two. Sizes in pixels of a view."""
+    lab, n = np.zeros(need.shape, int), 0
+    for y, x in np.argwhere(need):
+        if not lab[y, x]:
+            n += 1
+            todo = [(y, x)]
+            lab[y, x] = n
+            while todo:
+                p, q = todo.pop()
+                for i in range(max(p - 1, 0), min(p + 2, need.shape[0])):
+                    for j in range(max(q - 1, 0), min(q + 2, need.shape[1])):
+                        if need[i, j] and not lab[i, j]:
+                            lab[i, j] = n
+                            todo.append((i, j))
+    box = [[*np.argwhere(lab == k + 1).min(0), *(np.argwhere(lab == k + 1).max(0) + 1)] for k in range(n)]
+    cost = lambda b: a.call + (b[2] - b[0]) * (b[3] - b[1]) / need.size          # in full views
+    join = lambda b, c: [min(b[0], c[0]), min(b[1], c[1]), max(b[2], c[2]), max(b[3], c[3])]
+    while len(box) > 1:
+        win, i, j = max((cost(box[i]) + cost(box[j]) - cost(join(box[i], box[j])), i, j) for i in range(len(box)) for j in range(i))
+        if win < 0:
+            break
+        box = [b for k, b in enumerate(box) if k not in (i, j)] + [join(box[i], box[j])]
+    W, H = size
+    th, tw, pad = H / need.shape[0], W / need.shape[1], 20     # the rim of a rendered box is thrown away
+    out = []
+    for b in box:
+        x0, y0, x1, y1 = max(int(b[1] * tw) - pad, 0), max(int(b[0] * th) - pad, 0), min(int(np.ceil(b[3] * tw)) + pad, W), min(int(np.ceil(b[2] * th)) + pad, H)
+        out.append((x0, y0, x1, y1))
+    return out, sum(a.call + (x1 - x0) * (y1 - y0) / (W * H) for x0, y0, x1, y1 in out)
+
+
+def plan(E, C, clock, film, a, pick, big, gain):
+    """Which part of which frame has to be path traced, found with small renders of whole frames before anything big is made.
+    A frame half way is put together from the small renders of its two neighbours, like the big ones will be, and compared with
+    a small render of its own. Small against small: the denoiser softens both alike. Two views can agree and both be wrong
+    (a lamp that swings out and back, a shadow that passes between them), so the views alone cannot tell."""
+    size = max(big[0] // a.probe, 64), max(big[1] // a.probe, 36)
+    points = len(film.poses[film.frames[0]][0]) * 3 if film.table else 0
+    n = min(len(film.frames), 60)
+    V, G = E.allot(n, points, size), E.allot(n, points, (E.W, E.H))       # small light; geometry at full size, to see what is hidden
+    slot, out, log, seconds = {}, {}, [], []
+    grid = -(-(E.W // 4) // 8), -(-(E.H // 4) // 8)
+    cell = lambda x: np.sqrt(np.clip(x[..., :3] * gain, 0, 1))
+
+    def look(f):
+        clock("frame_set", film.seek, f)
+        if film.table:
+            E.pose(film.poses[f][0])
+        t = time.perf_counter()
+        x = C.probe(clock, size)
+        seconds.append(round(time.perf_counter() - t, 3))
+        return x
+
+    def keep(f, x):
+        k = slot[f] = len(slot)
+        if film.table:
+            E.pose(film.poses[f][0])
+        E.record(V, k, film.cams[f], x)
+        E.record(G, k, film.cams[f])
+
+    for f in pick:
+        keep(f, look(f))
+        out[f] = None                                          # the whole picture
+    todo = [(p, q, p, q) for p, q in zip(pick, pick[1:])]
+    limit = a.gap if film.table or film.lit else len(film.frames)
+    while todo and len(slot) < n:
+        p, q, lo, hi = todo.pop(0)
+        if hi - lo < 2:
+            continue
+        m = (lo + hi) // 2
+        real = look(m)
+        near = [slot[p], slot[q]]
+        order = near + [slot[f] for f in sorted(slot, key=lambda f: abs(f - m)) if slot[f] not in near]
+        guess = E.guess(V, film.cams[m], order, (m - p) / (q - p)).numpy()
+        known = np.where(guess[..., 3:] > 0, guess[..., :3], real[..., :3])
+        off = np.abs(cell(tile_mean(known, grid)) - cell(tile_mean(real[..., :3], grid))).max(-1)
+        hidden = tile_mean(E.need(G, film.cams[m], *near, gain)[..., 2:3], grid)[..., 0]
+        need = (off > a.wrong) | (hidden > .06)
+        boxes, _ = rectangles(need, big, a)
+        weight = np.where(need, np.maximum(off / a.wrong, 2. * (hidden > .06)) ** 2, 0) / need.size * (hi - lo) / 2        # squared error, times the frames it lasts
+        inside = lambda b: weight[b[1] * grid[1] // big[1]:-(-b[3] * grid[1] // big[1]), b[0] * grid[0] // big[0]:-(-b[2] * grid[0] // big[0])].sum()
+        boxes = [b for b in boxes if inside(b) > a.worth * price({0: [b]}, big, a)]
+        cost = price({0: boxes}, big, a)
+        log.append((p, m, q, dict(off=round(float(off.mean()), 4), hidden=round(float(hidden.mean()), 4), tiles=round(float(need.mean()), 3), boxes=len(boxes), price=round(cost, 2))))
+        print(f"framethrift V2: plan {log[-1]}", flush=True)
+        if boxes:
+            out[m] = None if cost > a.whole else boxes
+            keep(m, real)
+            todo += [(p, m, lo, m), (m, q, m, hi)]
+        elif hi - lo > limit:                                  # fine here; look on both sides of it
+            todo += [(p, q, lo, m), (p, q, m, hi)]
+    return out, log, seconds
+
+
+def tile_mean(x, grid):
+    """Mean over grid = columns, rows; cells of unequal size are fine."""
+    h, w, n = x.shape
+    ys, xs = np.arange(grid[1] + 1) * h // grid[1], np.arange(grid[0] + 1) * w // grid[0]
+    t = np.zeros((h + 1, w + 1, n))
+    t[1:, 1:] = x.astype(np.float64).cumsum(0).cumsum(1)
+    q = t[ys][:, xs]
+    return (q[1:, 1:] - q[:-1, 1:] - q[1:, :-1] + q[:-1, :-1]) / (np.diff(ys)[:, None, None] * np.diff(xs)[None, :, None])
+
+
+def price(work, big, a):
+    """Of a plan, in whole views."""
+    return sum(1 + a.call if b is None else sum(a.call + (x1 - x0) * (y1 - y0) / (big[0] * big[1]) for x0, y0, x1, y1 in b) for b in work.values())
 
 
 class Cycles:
@@ -196,7 +426,13 @@ class Cycles:
         bpy.data.images.remove(q)
         return px.reshape(n, n, n, 4)[..., :3].copy(), lo, hi
 
-    def path_trace(self, clock):
+    def path_trace(self, clock, box=None):
+        """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered."""
+        r = self.S.render
+        r.use_border = r.use_crop_to_border = box is not None
+        if box:
+            W, H = r.resolution_x, r.resolution_y
+            r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y = box[0] / W, box[2] / W, 1 - box[3] / H, 1 - box[1] / H
         p = os.path.join(self.tmp, "v.exr")
         s = self.S.render.image_settings
         s.file_format, s.color_mode, s.color_depth, s.exr_codec = "OPEN_EXR", "RGBA", "16", "NONE"
@@ -204,6 +440,15 @@ class Cycles:
         self.S.camera.data.dof.use_dof = False
         clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
         return clock("read EXR", self.read, p)
+
+    def probe(self, clock, size):
+        """The whole frame, small."""
+        r = self.S.render
+        was = r.resolution_x, r.resolution_y
+        r.resolution_x, r.resolution_y = size
+        x = self.path_trace(clock)
+        r.resolution_x, r.resolution_y = was
+        return x
 
     def read(self, p):
         im = bpy.data.images.load(p)
@@ -298,54 +543,80 @@ def shot(a, clock, film, E, C, big, out, lamps):
     pick, left = clock("choose views", choose, E, film, a)
     print(f"framethrift V2: frames {F[0]} to {F[-1]}, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}, "
           f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
-    V = E.allot(min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
-    each, slot = [], {}
+    partial, gain, log, probes = a.partial and not lamps.groups, 2. ** S.view_settings.exposure, [], []
+    if partial:
+        work, log, probes = clock("plan", plan, E, C, clock, film, a, pick, big, gain)
+        print(f"framethrift V2: {len(work)} views for {len(F)} frames, the price of {price(work, big, a):.1f} whole ones", flush=True)
+    V = E.allot(len(work) if partial else min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
+    each, slot, share = [], {}, {}
 
-    def light(f, g):
+    def light(f, g, box=None):
         """g: -1 with the changing lamps off, otherwise that group alone added."""
         lamps.set(lamps.groups[g] if g >= 0 else None)
-        kept = a.views and os.path.join(a.views, f"{f:04d}" + (f"-{g}" if lamps.groups else "") + ".npy")
+        kept = a.views and os.path.join(a.views, f"{f:04d}-{clock('fingerprint', fingerprint, S, film, f, g, box)}.npy")
         if kept and os.path.exists(kept):
             each.append(0.)
+            clock["views reused"] = clock.get("views reused", 0) + 1
             return np.load(kept)
         t = time.perf_counter()
-        rgb = C.path_trace(clock)
+        rgb = C.path_trace(clock, box)
         each.append(round(time.perf_counter() - t, 3))
         if kept:
             os.makedirs(a.views, exist_ok=True)
             np.save(kept, rgb.astype(np.float16))
         return rgb
 
-    def view(f):
+    def view(f, boxes=None, guess=None):
         k = slot[f] = len(slot)
         clock("frame_set", film.seek, f)
-        base = light(f, -1)
+        if boxes is None:
+            base = light(f, -1)
+        else:
+            pieces = [(b[0], b[1], light(f, -1, b)) for b in boxes]
         if film.table:
             E.pose(film.poses[f][0])
-        clock("store view", E.record, V, k, film.cams[f], base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
+        if boxes is None:
+            share[f] = 1.
+            clock("store view", E.record, V, k, film.cams[f], base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
+        else:
+            share[f] = round(sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / (big[0] * big[1]), 3)
+            clock("store view", E.patch, V, k, film.cams[f], guess, pieces)
 
-    for f in pick:
-        view(f)
-    todo, gain = list(zip(pick, pick[1:])), 2. ** S.view_settings.exposure
-    checks = []
-    while todo and len(slot) < V.obj.shape[0]:                 # two neighbours that disagree about the light get one in between
-        worst = []
-        for p_, q_ in todo:
-            if q_ - p_ > 1:
-                m = (p_ + q_) // 2
+    checks = log
+    if partial:
+        for m, boxes in work.items():                          # in the order of the plan: neighbours first
+            guess = None
+            if boxes is not None:
+                p_, q_ = next((p, q) for p, k, q, _ in log if k == m)
+                near = [slot[p_], slot[q_]]
                 if film.table:
                     E.pose(film.poses[m][0])
-                E.lamps(V, lamps.ratios(m), [slot[p_], slot[q_]])
-                worst.append((clock("compare views", E.differ, V, film.cams[m], slot[p_], slot[q_], gain), p_, m, q_))
-        checks += [(p_, q_, round(e, 5)) for e, p_, _, q_ in worst]
-        todo = []
-        for e, p_, m, q_ in sorted(worst, reverse=True):
-            if e > a.differ and len(slot) < V.obj.shape[0]:
-                view(m)
-                todo += [(p_, m), (m, q_)]
+                guess = clock("guess", E.guess, V, film.cams[m], near + [slot[f] for f in sorted(slot, key=lambda f: abs(f - m)) if slot[f] not in near], (m - p_) / (q_ - p_))
+            view(m, boxes, guess)
+    else:
+        for f in pick:
+            view(f)
+        todo = list(zip(pick, pick[1:]))
+        while todo and len(slot) < V.obj.shape[0]:             # two neighbours that disagree about the light get one in between
+            found = []
+            for p_, q_ in todo:
+                if q_ - p_ > 1:
+                    m = (p_ + q_) // 2
+                    if film.table:
+                        E.pose(film.poses[m][0])
+                    E.lamps(V, lamps.ratios(m), [slot[p_], slot[q_]])
+                    q = clock("compare views", E.need, V, film.cams[m], slot[p_], slot[q_], gain)
+                    whole = dict(differ=round(float(q[..., 0].sum() / max(q[..., 1].sum(), 1)), 5), both=round(float(q[..., 1].mean()), 4), none=round(float(q[..., 2].mean()), 4))
+                    checks.append((p_, m, q_, whole))
+                    found.append((whole["differ"], p_, m, q_))
+            todo = []
+            for e, p_, m, q_ in sorted(found, reverse=True):
+                if e > a.differ and len(slot) < V.obj.shape[0]:
+                    view(m)
+                    todo += [(p_, m), (m, q_)]
     pick = sorted(slot)
     engine.wp.synchronize()
-    rays, t_frames, moments = [], [], []
+    rays, t_frames, moments, doubt = [], [], [], []
     for f in F:
         t = time.perf_counter()
         if film.table:
@@ -357,11 +628,12 @@ def shot(a, clock, film, E, C, big, out, lamps):
         rest = [slot[q] for q in sorted(pick, key=lambda q: abs(q - f)) if slot[q] not in near]
         blend = (f - pick[before]) / (pick[after] - pick[before]) if after != before and pick[before] <= f else 0.
         rays.append(clock("frame", E.frame, V, film.cams[f], near + rest, blend, a.first, a.most, a.limit, shutter=film.open.get(f)))
+        doubt.append(round(E.doubt / (E.W * E.H), 6))
         moments.append(E.moments if film.open else 1)
         x = clock("view transform and copy", lambda: E.shown().copy())
         t_frames.append(time.perf_counter() - t)
         clock("wait for the encoder", out.q.put, (f, x))
-    return dict(range=[F[0], F[-1]], views=pick, checks=checks, unseen=left, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
+    return dict(range=[F[0], F[-1]], views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 
 def main(argv=None, seek=None):
@@ -372,9 +644,15 @@ def main(argv=None, seek=None):
     p.add_argument("--start", type=int); p.add_argument("--end", type=int)
     p.add_argument("--samples", type=int, help="samples of the path traced views, default as in the file")
     p.add_argument("--scale", type=float, default=1.5, help="size of the views relative to the output; the samples are lowered to match")
-    p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves")
+    p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves; with --partial only what moves is rendered again")
+    p.add_argument("--partial", action=argparse.BooleanOptionalAction, default=True, help="views between the first ones render only what changed")
+    p.add_argument("--wrong", type=float, default=.02, help="partial views: distance from the check render above which a tile is rendered again; about .01 is noise")
+    p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
+    p.add_argument("--probe", type=int, default=6, help="partial views: how much smaller than a view the check render is")
+    p.add_argument("--call", type=float, default=.08, help="partial views: fixed price of one more call of Cycles, in full views")
+    p.add_argument("--whole", type=float, default=.7, help="partial views: price above which the whole view is rendered")
     p.add_argument("--differ", type=float, default=.002, help="disagreement of neighbouring views above which another is made between them")
-    p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
+    p.add_argument("--gain", type=float, default=.03, help="a view has to add this share of the picture")
     p.add_argument("--candidates", type=int, default=16)
     p.add_argument("--first", type=int, default=16); p.add_argument("--most", type=int, default=32)
     p.add_argument("--limit", type=float, default=.002, help="noise of a pixel above which it gets all lens rays")
@@ -415,7 +693,7 @@ def main(argv=None, seek=None):
     total = time.time() - T0
     px = W * H
     t, rays, moments = ([x for q in logs for x in q[k]] for k in ("t", "rays", "moments"))
-    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "views", "checks", "unseen", "view_seconds", "moving", "lit")} for q in logs],
+    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "views", "share", "checks", "probes", "unseen", "doubt", "view_seconds", "moving", "lit")} for q in logs],
                renders=sum(len(q["view_seconds"]) for q in logs), lamp_groups=len(lamps.groups), seconds={k: round(v, 3) for k, v in clock.items()},
                frame_ms=dict(median=round(1e3 * float(np.median(t)), 2), worst=round(1e3 * max(t), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
                per_frame_ms=round(1e3 * total / len(F), 1), hard=round(float(np.mean([q[0] for q in rays])) / px, 4), harder=round(float(np.mean([q[1] for q in rays])) / px, 4),

@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 wp.config.quiet = True
+wp.config.enable_backward = False              # no gradients: half the code to compile
 FAR = 1e7
 
 
@@ -287,11 +288,12 @@ def k_clean(obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32,
 
 @wp.kernel
 def k_first(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, W: wp.int32, H: wp.int32,
-            out: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32, ndim=2), tiles: wp.array(dtype=wp.float32, ndim=2)):
+            out: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), tiles: wp.array(dtype=wp.float32, ndim=2)):
     y, x = wp.tid()
     h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
     out[y, x] = light(V, order, n, blend, h, 1)
     obj[y, x] = h.obj
+    nrm[y, x] = h.n
     q = 0.0
     if h.obj >= 0:
         q = 1.0 / wp.dot(h.p - c.eye, c.forward)
@@ -420,8 +422,10 @@ def k_put(todo: wp.array(dtype=wp.vec2i), acc: wp.array(dtype=wp.vec4, ndim=2), 
 
 
 @wp.kernel
-def k_mend(a: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), b: wp.array(dtype=wp.vec4, ndim=2)):
-    """Pixels no view knows take the colour of the same object beside them, or of anything."""
+def k_mend(a: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2),
+           last: wp.int32, b: wp.array(dtype=wp.vec4, ndim=2)):
+    """Pixels no view knows take the colour of the same surface beside them: same object, close in depth, facing alike.
+    Only the last pass takes anything, rather than leave a hole. All of them stay marked: trust 1e-6, or 1e-7 for a guess."""
     y, x = wp.tid()
     b[y, x] = a[y, x]
     if a[y, x][3] > 0.0:
@@ -435,12 +439,19 @@ def k_mend(a: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndi
             if a[p, q][3] > 0.0:
                 g = wp.vec4(a[p, q][0], a[p, q][1], a[p, q][2], 1.0)
                 any_ += g
-                if obj[p, q] == obj[y, x]:
-                    same += g
+                if obj[p, q] == obj[y, x] and wp.abs(inv[p, q] - inv[y, x]) <= 0.05 * inv[y, x]:
+                    same += g * wp.max(wp.dot(nrm[p, q], nrm[y, x]), 0.02)
     if same[3] > 0.0:
-        any_ = same
-    if any_[3] > 0.0:
-        b[y, x] = wp.vec4(any_[0] / any_[3], any_[1] / any_[3], any_[2] / any_[3], 1e-6)
+        b[y, x] = wp.vec4(same[0] / same[3], same[1] / same[3], same[2] / same[3], 1e-6)
+    elif last == 1 and any_[3] > 0.0:
+        b[y, x] = wp.vec4(any_[0] / any_[3], any_[1] / any_[3], any_[2] / any_[3], 1e-7)
+
+
+@wp.kernel
+def k_doubt(a: wp.array(dtype=wp.vec4, ndim=2), n: wp.array(dtype=wp.int32)):
+    y, x = wp.tid()
+    if a[y, x][3] <= 0.0:
+        wp.atomic_add(n, 0, 1)
 
 
 @wp.kernel
@@ -478,18 +489,72 @@ def k_cover(s: Scene, c: Cam, V: Views, k: wp.int32, W: wp.int32, H: wp.int32, s
 
 
 @wp.kernel
-def k_differ(s: Scene, c: Cam, V: Views, i: wp.int32, j: wp.int32, W: wp.int32, H: wp.int32, gain: wp.float32, sums: wp.array(dtype=wp.float32)):
-    """How far two views disagree about the light on what a frame shows: reflections, shadows and lamps that moved."""
+def k_need(s: Scene, c: Cam, V: Views, i: wp.int32, j: wp.int32, W: wp.int32, H: wp.int32, gain: wp.float32, out: wp.array(dtype=wp.vec4, ndim=2)):
+    """What a frame between two views is short of, at every fourth pixel: how far the views disagree about the light, whether
+    both could be asked, whether neither saw it, whether it is on something that moves."""
     y, x = wp.tid()
     h = trace(s, c.eye, direction(c, (float(x) * 4.0 + 2.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) * 4.0 + 2.5) / float(H) * 2.0))
     a = lookup(V, i, h, 0)
     b = lookup(V, j, h, 0)
+    r = wp.vec4(0.0, 0.0, 0.0, float(h.moves))
     if a[3] > 0.5 and b[3] > 0.5:
         m = 0.0
         for k in range(3):
             m = wp.max(m, wp.abs(wp.sqrt(wp.clamp(a[k] * gain, 0.0, 1.0)) - wp.sqrt(wp.clamp(b[k] * gain, 0.0, 1.0))))
-        wp.atomic_add(sums, 0, wp.max(m - 0.04, 0.0))
-    wp.atomic_add(sums, 1, 1.0)
+        r[0] = wp.max(m - 0.04, 0.0)
+        r[1] = 1.0
+    elif a[3] <= 0.0 and b[3] <= 0.0:
+        r[2] = 1.0
+    out[y, x] = r
+
+
+@wp.kernel
+def k_fill(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, W: wp.int32, H: wp.int32, out: wp.array(dtype=wp.vec4, ndim=2)):
+    """A view put together from others."""
+    y, x = wp.tid()
+    h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
+    out[y, x] = light(V, order, n, blend, h, 1)
+
+
+@wp.kernel
+def k_small(q: wp.array(dtype=wp.vec4, ndim=2), w: wp.int32, h: wp.int32, out: wp.array(dtype=wp.vec4, ndim=2)):
+    y, x = wp.tid()
+    a = q[y, x]
+    if a[3] > 0.0:
+        a = wp.vec4(a[0], a[1], a[2], 1.0)
+    wp.atomic_add(out, y * h / q.shape[0], x * w / q.shape[1], a)
+
+
+@wp.kernel
+def k_paste(a: wp.array(dtype=wp.vec4, ndim=2), fresh: wp.array(dtype=wp.vec3, ndim=2), x0: wp.int32, y0: wp.int32, soft: wp.int32):
+    """A freshly rendered rectangle, its rim faded into what was there (not at the edge of the picture)."""
+    y, x = wp.tid()
+    h = fresh.shape[0]
+    w = fresh.shape[1]
+    d = 1e6
+    if x0 > 0:
+        d = wp.min(d, float(x))
+    if y0 > 0:
+        d = wp.min(d, float(y))
+    if x0 + w < a.shape[1]:
+        d = wp.min(d, float(w - 1 - x))
+    if y0 + h < a.shape[0]:
+        d = wp.min(d, float(h - 1 - y))
+    q = a[y0 + y, x0 + x]
+    t = wp.clamp((d - 4.0) / float(soft), 0.0, 1.0)               # the outermost pixels were denoised without neighbours
+    if q[3] <= 0.0:
+        t = 1.0
+    g = fresh[y, x] * t + wp.vec3(q[0], q[1], q[2]) * (1.0 - t)
+    a[y0 + y, x0 + x] = wp.vec4(g[0], g[1], g[2], 1.0)
+
+
+@wp.kernel
+def k_store(a: wp.array(dtype=wp.vec4, ndim=2), rgb: wp.array(dtype=wp.vec3, ndim=2), ok: wp.array(dtype=wp.uint8, ndim=2)):
+    y, x = wp.tid()
+    q = a[y, x]
+    rgb[y, x] = wp.vec3(q[0], q[1], q[2])
+    if q[3] <= 0.0:
+        ok[y, x] = wp.uint8(0)
 
 
 @wp.kernel
@@ -518,6 +583,7 @@ class Engine:
         z = lambda t, *s: wp.zeros(s or (H, W), dtype=t, device=self.d)
         self.out, self.tmp, self.acc, self.var = z(wp.vec4), z(wp.vec4), z(wp.vec4), z(wp.vec3)
         self.obj, self.inv, self.tiles = z(wp.int32), z(wp.float32), z(wp.float32, (H + 15) // 16, (W + 15) // 16)
+        self.nrm = z(wp.vec3)
         self.todo, self.more, self.count = z(wp.vec2i, H * W), z(wp.vec2i, H * W), z(wp.int32, 1)
         self.byte = z(wp.uint8, H, W, 3)
 
@@ -588,11 +654,33 @@ class Engine:
         wp.launch(k_cover, (H, W), [self.S, self.cam(cam), V, k, W, H, int(still_only), seen], device=self.d)
         return seen.numpy().astype(bool)
 
-    def differ(self, V, cam, i, j, gain):
-        q = wp.zeros(2, dtype=wp.float32, device=self.d)
-        wp.launch(k_differ, (self.H // 4, self.W // 4), [self.S, self.cam(cam), V, i, j, self.W, self.H, gain, q], device=self.d)
-        q = q.numpy()
-        return float(q[0] / q[1])
+    def need(self, V, cam, i, j, gain):
+        """See k_need; at a quarter of the output size."""
+        q = wp.zeros((self.H // 4, self.W // 4), dtype=wp.vec4, device=self.d)
+        wp.launch(k_need, q.shape, [self.S, self.cam(cam), V, i, j, self.W, self.H, gain, q], device=self.d)
+        return q.numpy()
+
+    def guess(self, V, cam, order, blend):
+        """The view other views would give at this camera, without storing it."""
+        H, W = V.obj.shape[1:]
+        o, q = wp.array(np.asarray(order, np.int32), device=self.d), wp.zeros((H, W), dtype=wp.vec4, device=self.d)
+        wp.launch(k_fill, (H, W), [self.S, self.cam(cam), V, o, len(order), float(blend), W, H, q], device=self.d)
+        return q
+
+    def small(self, q, size):
+        """Mean of a picture in cells, size = columns, rows. The fourth number is the share that is known."""
+        out = wp.zeros((size[1], size[0]), dtype=wp.vec4, device=self.d)
+        wp.launch(k_small, q.shape, [q, size[0], size[1], out], device=self.d)
+        x = out.numpy()
+        return x / np.maximum(np.histogram(np.arange(q.shape[0]) * size[1] // q.shape[0], size[1], (0, size[1]))[0][:, None, None] * np.histogram(np.arange(q.shape[1]) * size[0] // q.shape[1], size[0], (0, size[0]))[0][None, :, None], 1)
+
+    def patch(self, V, k, cam, q, pieces, soft=16):
+        """Stores the picture q from guess() as view k, with the freshly rendered pieces in it: (x, y, picture)."""
+        self.record(V, k, cam)
+        for x, y, rgb in pieces:
+            new = wp.array(np.ascontiguousarray(rgb[..., :3], np.float32), dtype=wp.vec3, device=self.d)
+            wp.launch(k_paste, new.shape, [q, new, x, y, soft], device=self.d)
+        wp.launch(k_store, q.shape, [q, V.rgb[k], V.ok[k]], device=self.d)
 
     def lens_rays(self, V, a, cam, todo, n, first, many, shutter):
         """Rays first..first+many for n pixels, spread over the moments the shutter is open."""
@@ -618,7 +706,7 @@ class Engine:
         o = wp.array(np.asarray(order, np.int32), device=d)
         a = [self.S, c, V, o, len(order), float(blend), W, H]
         self.tiles.zero_()
-        wp.launch(k_first, (H, W), a + [self.out, self.obj, self.inv, self.tiles], device=d)
+        wp.launch(k_first, (H, W), a + [self.out, self.obj, self.inv, self.nrm, self.tiles], device=d)
         if shutter:
             cams, tri = shutter
             points = [wp.array(q.reshape(-1, 3), dtype=wp.vec3, device=d) for q in tri] if self.S.has_move else None
@@ -641,8 +729,11 @@ class Engine:
             if m:
                 self.lens_rays(V, a, cam, self.more, m, first if not shutter else -(-first // self.moments) * self.moments, most - first, shutter)
             wp.launch(k_put, n, [self.todo, self.acc, self.var, self.out], device=d)
-        for _ in range(3):
-            wp.launch(k_mend, (H, W), [self.out, self.obj, self.tmp], device=d)
+        self.count.zero_()
+        wp.launch(k_doubt, (H, W), [self.out, self.count], device=d)
+        self.doubt = int(self.count.numpy()[0])                # pixels nobody could answer
+        for i in range(3 if self.doubt else 0):
+            wp.launch(k_mend, (H, W), [self.out, self.obj, self.inv, self.nrm, int(i == 2), self.tmp], device=d)
             self.out, self.tmp = self.tmp, self.out
         return n, m
 
