@@ -10,19 +10,38 @@ views disagree about the light.
     pip install --target packages --no-deps warp-lang imageio-ffmpeg
     FT2_PACKAGES=packages blender -b scene.blend -P v2/render.py -- --video out.mp4 --cycles-device OPTIX
 
+Lamps that only change power or colour can be split off with `--plan` (`L = L_off + ratio * (L_on - L_off)`, one more render per
+group). Motion blur is taken from the scene. Animation driven by a script: `render.main(argv, seek)`.
+
 ## Measured so far
 
-On a cloud CPU only, 480x270, frames with depth of field (f/1.4), against a denoised reference with more samples and another
-seed (walk 384, mirror 256). Not a speed measurement. PSNR over 6 consecutive frames, one run each.
+On a cloud CPU only, small pictures, against a denoised reference with more samples and another seed (walk 384, others 256).
+Not a speed measurement. One run each.
 
 | Scene | V2 | Full render, 64 samples | Flicker V2 / full |
 |---|---|---|---|
-| walk, 4 of 25 frames path traced | 42.6 dB | 47.6 dB | 0.81 / 0.67 |
-| mirror, 4 of 6 frames path traced | 43.3 dB | 50.5 dB | 0.80 / 0.56 |
+| walk, f/1.4, 480x270, 4 of 25 frames path traced | 44.4 dB | 47.6 dB | 0.76 / 0.67 |
+| mirror, f/1.4, 4 of 6 | 45.1 dB | 50.5 dB | 0.74 / 0.56 |
+| mirror, motion blur, faster head, 3 of 4 | 45.5 dB | 50.4 dB | 0.74 / 0.57 |
+| chaos, 8 of 8, so no gain (32 samples: 36.5 dB) | 36.4 dB | | 1.76 / 1.80 at 32 |
 
-About 92% of the squared error sits around edges. 8, 16 and 32 first lens rays gave 43.3, 43.6 and 43.7 dB; views at 1.5 times
-the size gave 43.6 dB. walk was measured before subdivision levels were matched to the render, so it should be measured again.
-On the lightning scene (chaos) all 8 of 8 frames became views, so nothing is gained there. Its quality is not measured.
+Plain Cycles with few samples is the comparison that counts. walk: 1, 2, 4, 8, 12, 16 samples gave 38.0, 40.0, 42.0, 43.4,
+44.1, 45.0 dB. V2 took as long on the RTX 3060 as roughly 9 samples would (calculated, 25 frames), so on a one second clip it is
+less than 1 dB ahead. The gain has to come from long shots, where a view serves many frames.
+
+A film scene with 637,000 triangles (not in this repository), 360x640, 10 frames, 3 frames against 256 samples:
+
+| | PSNR | Flicker |
+|---|---|---|
+| V2, 3 of 10 frames path traced, 8 then 32 rays above .004 | 39.1 dB | 1.70 |
+| V2, 16 then 32 rays above .002 (now the default) | 39.8 dB | 1.55 |
+| V2, 64 rays everywhere | 40.1 dB | 1.46 |
+| Cycles, 12 samples | 36.5 dB | 2.58 |
+| Cycles, 24 samples, about the time V2 takes on this CPU | 38.5 dB | 2.20 |
+| Cycles, 64 samples | 41.1 dB | 1.75 |
+
+A lamp that flickers at random, walk, 25 frames: 4 views in two lamp groups, 8 renders, gave 45.3 dB against 47.8 dB for 64 samples.
+The other tables were made with 8 first rays. The new default has not been timed on a graphics card.
 
 ## First tour on the RTX 3060
 
@@ -49,12 +68,12 @@ A first start compiles the kernels, about 45 s once. Highest temperature 83 degr
 
 ## Not handled
 
-Motion blur, hair, volumes, displacement, transparency, objects that appear or change their number of faces, a material that
-changes on an object that stays the same. There is no audit of the finished frame: something that happens only between two
+Hair, volumes, displacement, transparency, objects that appear or change their number of faces, exposure that
+changes during a shot. A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
 views and that they agree about is missed.
 
 ## Next
 
 1. Finish `v2/bench/tour1.json` (only cost-chaos is left; finished jobs are skipped).
 2. Same scenes on the card at 1080p: V2, framethrift 1.0 and full renders against 1024 samples, at least 49 frames.
-3. ColorVideoVDP (needs PyTorch), motion blur, an audit.
+3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.

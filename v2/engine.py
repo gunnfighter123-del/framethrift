@@ -176,6 +176,39 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
 
 
 @wp.func
+def near(V: Views, k: wp.int32, h: Hit) -> wp.vec4:
+    """The closest point of the same object in view k, for a spot it did not quite see: rims of round things, mostly."""
+    c = V.cam[k]
+    H = V.rgb.shape[1]
+    W = V.rgb.shape[2]
+    if h.obj < 0:
+        return wp.vec4(0.0)
+    p = h.p
+    if h.moves == 1:
+        p = V.moving[k, h.tri * 3] * h.u + V.moving[k, h.tri * 3 + 1] * h.v + V.moving[k, h.tri * 3 + 2] * (1.0 - h.u - h.v)
+    s = screen(c, p)
+    if s[2] <= 0.0:
+        return wp.vec4(0.0)
+    x = int(wp.floor((s[0] * 0.5 + 0.5) * float(W)))
+    y = int(wp.floor((0.5 - s[1] * 0.5) * float(H)))
+    total = wp.vec4(0.0)
+    for j in range(-2, 3):
+        for i in range(-2, 3):
+            a = y + j
+            b = x + i
+            if a < 0 or b < 0 or a >= H or b >= W:
+                continue
+            if V.obj[k, a, b] != h.obj or V.ok[k, a, b] == wp.uint8(0) or wp.abs(V.z[k, a, b] - s[2]) > 0.05 * s[2]:
+                continue
+            w = 1.0 / (1.0 + float(i * i + j * j) * float(i * i + j * j))
+            g = V.rgb[k, a, b]
+            total += wp.vec4(g[0], g[1], g[2], 1.0) * w
+    if total[3] <= 0.0:
+        return wp.vec4(0.0)
+    return wp.vec4(total[0] / total[3], total[1] / total[3], total[2] / total[3], 1.0)
+
+
+@wp.func
 def light(V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, h: Hit, sharp: wp.int32) -> wp.vec4:
     """The two views around the frame in time are mixed; the others only help where both are blind."""
     a = lookup(V, order[0], h, sharp)
@@ -198,6 +231,10 @@ def light(V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.floa
             best = c
     if best[3] > 0.0:
         return wp.vec4(best[0], best[1], best[2], 1.0)
+    for i in range(n):                                             # a ray without an answer would hand its share of the pixel to the other side of the edge
+        c = near(V, order[i], h)
+        if c[3] > 0.0:
+            return c
     return wp.vec4(0.0)
 
 
