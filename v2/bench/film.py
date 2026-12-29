@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """V2 against plain Cycles in the same time on a scene that a script builds, on the graphics card. One job per process, so that a tour can stop between jobs:
-blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), auto, plainq, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
+blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), auto, cyc (plain Cycles as auto would do it), plainq, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
 Files: OUT/SCENE/MODE-RUN/0001.bmp or .npy and OUT/SCENE/MODE-RUN.json. PACKAGE holds mekan.py, plan.json and tarif/SCENE.json."""
 import json, os, sys, time
 import bpy, numpy as np
@@ -44,18 +44,19 @@ def ssim(x, y, n=8):
 if mode == "compare":
     R = f"{W}/ref-0"; F = sorted(int(p[:4]) for p in os.listdir(R)); refs = {f: read(R, f) for f in F}; res = {}
     for d in sorted(os.listdir(W)):
-        if not os.path.isdir(f"{W}/{d}") or d == "ref-0" or not all(os.path.exists(f"{W}/{d}/{f:04d}{q}") for f in F for q in [".npy" if d[0] in "va" else ".bmp"]):
+        if not os.path.isdir(f"{W}/{d}") or d == "ref-0" or not all(any(os.path.exists(f"{W}/{d}/{f:04d}{q}") for q in (".npy", ".bmp")) for f in F):
             continue
         X = {f: read(f"{W}/{d}", f) for f in F}; e = {f: X[f] - refs[f] for f in F}; db = [float(10 * np.log10(65025 / np.mean(e[f] ** 2))) for f in F]
         res[d] = dict(psnr=float(np.mean(db)), worst=min(db), ssim=float(np.mean([ssim(X[f], refs[f]) for f in F])), flicker=float(np.mean([np.abs(e[f + 1] - e[f]).mean() for f in F if f + 1 in e])), bias=float(np.mean([e[f].mean() for f in F])))
+        res[d]["frames"] = [round(q, 2) for q in db]; res[d]["black"] = [round(float(100 * ((X[f].max(-1) < 4) & (refs[f].max(-1) > 12)).mean()), 3) for f in F]
         print("COMPARE", scene, d, res[d], flush=True)
     json.dump(res, open(f"{W}/compare.json", "w"), indent=1); sys.exit()
 
 S, seek = setup()
-if mode in ("v2", "auto", "v2q"):
+if mode in ("v2", "auto", "v2q", "cyc"):
     sys.path[:0] = [REPO, REPO + "/v2"]; import render
     render.T0 = time.time()
-    render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", "auto" if mode == "auto" else "v2"]
+    render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", dict(auto="auto", cyc="cycles").get(mode, "v2")]
                 + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else []), seek)
     sys.exit()
 os.makedirs(name, exist_ok=True); im = S.render.image_settings; im.file_format, im.color_mode, im.color_depth = "BMP", "RGB", "8"   # uncompressed like the raw frames of V2

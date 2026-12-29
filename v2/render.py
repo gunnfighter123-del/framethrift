@@ -560,13 +560,13 @@ class Cycles:
         clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
         return clock("read EXR", self.read, p)
 
-    def plain(self, clock, samples):
-        """The frame as the file asks for it, with fewer samples."""
+    def plain(self, clock, samples, box=None):
+        """The frame as the file asks for it, with fewer samples, or a box of it."""
         kept = [(o, k, getattr(o, k)) for o, k, _ in self.own]
         for o, k, v in self.own:
             setattr(o, k, v)
         self.S.cycles.samples = samples
-        x = self.path_trace(clock, lens=self.lens)
+        x = self.path_trace(clock, box, self.lens)
         for o, k, v in kept:
             setattr(o, k, v)
         return x
@@ -665,6 +665,33 @@ class Lamps:
         return [g["oran"][f - self.first] for g in self.groups]
 
 
+def fill_holes(E, C, clock, film, a, f, tile=32):
+    """Where whole patches of a frame are unknown, plain Cycles renders a box around them. Thin rims are left to the mended colour.
+    Returns the share of the frame that was rendered."""
+    x = E.out.numpy()
+    hole = x[..., 3] <= 2e-6
+    H, W = hole.shape
+    grid = np.add.reduceat(np.add.reduceat(hole.astype(np.int32), np.arange(0, H, tile), 0), np.arange(0, W, tile), 1)
+    if not (grid > 24).any():
+        return 0.
+    near = np.pad(grid > 24, 1)                                # a patch goes on into the tiles beside it
+    near = np.logical_or.reduce([near[1 + j:near.shape[0] - 1 + j, 1 + i:near.shape[1] - 1 + i] for j in (-1, 0, 1) for i in (-1, 0, 1)]) & (grid > 0)
+    boxes, _ = rectangles(near, (W, H), a)
+    soft = hole.astype(np.float32)                             # fades out over a few pixels
+    for ax in (0, 1):
+        soft = np.maximum.reduce([np.roll(soft, k, ax) * (1 - abs(k) / 5) for k in range(-4, 5)])
+    clock("frame_set", film.seek, f)
+    x, area = x.copy(), 0
+    for b in boxes:
+        q = C.plain(clock, a.full_samples, b)
+        part = np.s_[b[1]:b[1] + q.shape[0], b[0]:b[0] + q.shape[1]]
+        w = soft[part][..., None]
+        x[part][..., :3] = x[part][..., :3] * (1 - w) + q[..., :3] * w
+        area += q.shape[0] * q.shape[1]
+    E.show(x)
+    return area / (W * H)
+
+
 def shot(a, clock, film, E, C, big, out, lamps):
     S, F = film.S, film.frames
     film.lit -= {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
@@ -753,7 +780,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
                     todo += [(p_, m), (m, q_)]
     pick = sorted(slot)
     engine.wp.synchronize()
-    rays, t_frames, moments, doubt = [], [], [], []
+    rays, t_frames, moments, doubt, filled = [], [], [], [], []
     for f in F:
         t = time.perf_counter()
         if film.table:
@@ -769,12 +796,16 @@ def shot(a, clock, film, E, C, big, out, lamps):
                 clock("frame_set", film.seek, f)
                 E.show(clock("plain", C.plain, clock, a.full_samples))
                 E.doubt = 0
+        if E.doubt > 30 and not film.open:
+            filled.append(clock("fill holes", fill_holes, E, C, clock, film, a, f))
         doubt.append(round(E.doubt / (E.W * E.H), 6))
         moments.append(E.moments if film.open else 1)
         x = clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())
         t_frames.append(time.perf_counter() - t)
         clock("wait for the encoder", out.q.put, (f, x))
     pick = sorted(slot)
+    if filled:
+        print(f"framethrift V2: holes in {sum(q > 0 for q in filled)} frames filled by plain Cycles, {100 * sum(filled) / len(F):.2f}% of all pixels", flush=True)
     return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 

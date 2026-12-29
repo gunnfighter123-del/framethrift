@@ -593,6 +593,8 @@ def blackman_harris(width):
 
 
 class Engine:
+    sides = 5              # views asked before and after a frame
+
     def __init__(self, W, H, filter_width=1.5, device=None):
         self.d = wp.get_device(device) if device else (wp.get_device("cuda:0") if wp.is_cuda_available() else wp.get_device("cpu"))
         self.W, self.H = W, H
@@ -684,7 +686,8 @@ class Engine:
         i = np.arange(len(times))
         t = np.asarray(times, float)
         a, b = i[t <= now], i[t > now]
-        v = np.concatenate([a[np.argsort(-t[a], kind="stable")], b[np.argsort(t[b], kind="stable")]]).astype(np.int32)
+        a, b = a[np.argsort(-t[a], kind="stable")][:self.sides], b[np.argsort(t[b], kind="stable")][:self.sides]      # asking dozens of views costs more than the light is worth
+        v = np.concatenate([a, b]).astype(np.int32)
         o = Near()
         o.view, o.time = wp.array(v, dtype=wp.int32, device=self.d), wp.array(t[v].astype(np.float32), dtype=wp.float32, device=self.d)
         o.n, o.before, o.now = len(v), len(a), float(now)
