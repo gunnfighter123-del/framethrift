@@ -50,10 +50,11 @@ def load_native():
         lib.blur.argtypes = [p, i, i, i, i, p]
         try:
             lib.pull.argtypes = [p] * 13 + [i, i, i, i, i, p, p]
-            lib.rim.argtypes = [p, n] + [p] * 15 + [i, i, i, p, p]
+            lib.spots.argtypes = [p, n, p, i, i, i, i, p, p, i, p, p, p, p]
+            lib.rim.argtypes = [p, n, i] + [p] * 15 + [i, i, i, p, p]
         except AttributeError:
             return None
-        lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = lib.rim.restype = None
+        lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = lib.rim.restype = lib.spots.restype = None
     return lib
 
 
@@ -612,7 +613,7 @@ def mend(img, hole, obj):
 
 def spots(kind, width):
     """Places inside a pixel, spread like the pixel filter of Cycles, so that all of them count the same."""
-    n, q = 16, np.linspace(-.5, .5, 1001)
+    n, q = 32, np.linspace(-.5, .5, 1001)
     if kind == "BOX":
         g, width = np.ones_like(q), 1.
     elif kind == "GAUSSIAN":
@@ -631,24 +632,29 @@ def surfaces(T, keys, px, places):
     """Colour of the pixels px of frame T from the surfaces behind several spots of each, and how many spots were found."""
     H, W = T.id.shape
     C = keys[0][0].layers.shape[2]
-    owner = np.append(T.geo.owner(), 0).astype(np.int32)
+    owner, n = np.append(T.geo.owner(), 0).astype(np.int32), len(places)
+    rank = np.full(H * W, -1, np.int32)
+    rank[px] = np.arange(len(px))
+    tri, M, at = (np.ascontiguousarray(x, np.float32) for x in (T.geo.tri, T.M, places))
+    z, i, u, v = np.full((len(px), n), np.inf, np.float32), np.full((len(px), n), -1, np.int64), *(np.zeros((len(px), n), np.float32) for _ in range(2))
+    each(lambda y: NATIVE.spots(tri.ctypes.data, len(tri), M.ctypes.data, W, H, y.start, y.stop, rank.ctypes.data, at.ctypes.data, n, *(x.ctypes.data for x in (z, i, u, v))), H)
 
-    def spot(q):
-        M = T.M.copy()
-        M[0] -= 2 * q[0] / W * M[3]
-        M[1] += 2 * q[1] / H * M[3]
-        see, color, weight = raster(T.geo.tri, M, W, H), 0, 0
+    def spot(k):
+        M = T.M.astype(np.float64)
+        M[0] -= 2 * places[k][0] / W * M[3]
+        M[1] += 2 * places[k][1] / H * M[3]
+        color, weight = 0, 0
         for K, w in keys:
-            ptr = [px, *see, owner] + links(T, K, M) + [K.nor, np.ascontiguousarray(K.mix, np.uint8), K.layers]
+            rest = [owner] + links(T, K, M) + [K.nor, np.ascontiguousarray(K.mix, np.uint8), K.layers]
             out, ok = np.empty((len(px), C), np.float32), np.empty(len(px), np.uint8)
-            NATIVE.rim(ptr[0].ctypes.data, len(px), *(x.ctypes.data for x in ptr[1:]), W, H, C, out.ctypes.data, ok.ctypes.data)
+            NATIVE.rim(px.ctypes.data, len(px), n, i.ctypes.data + 8 * k, u.ctypes.data + 4 * k, v.ctypes.data + 4 * k, *(x.ctypes.data for x in rest), W, H, C, out.ctypes.data, ok.ctypes.data)
             w = (ok * (w + 1e-6)).astype(np.float32)[:, None]
             color, weight = color + out * w, weight + w
         return color / np.maximum(weight, 1e-9), (weight[:, 0] > 0).astype(np.float32)
     color, found = 0, 0
-    for c, n in POOL.map(spot, places):
-        color, found = color + c, found + n
-    return color / np.maximum(found, 1)[:, None], found / len(places)
+    for c, some in POOL.map(spot, range(n)):
+        color, found = color + c, found + some
+    return color / np.maximum(found, 1)[:, None], found / n
 
 
 def outlines(img, T, A, B, limit, places):

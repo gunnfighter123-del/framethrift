@@ -25,10 +25,32 @@ static void one(const V *p, int64_t id, int flat, int W, int H, float *z, int64_
         if (far < z[i]) { z[i] = far; ib[i] = id; ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
     }
 }
-API void raster(const float *tri, int64_t n, const float *M, int W, int H, int64_t *ib, float *ub, float *vb) {
-    float *z = malloc(sizeof(float) * W * H);
+typedef struct {
+    int W, H, y0, y1, n;                    // rows y0..y1; n spots per pixel, or 0 for one in the middle of every pixel
+    const int32_t *rank; const float *spot; // with spots: number of the pixel in the list or -1, and places inside a pixel
+    float *z, *ub, *vb; int64_t *ib;
+} Grid;
+static void draw(const V *p, int64_t id, int flat, const Grid *g) {
+    if (!g->n) { one(p, id, flat, g->W, g->H, g->z, g->ib, g->ub, g->vb); return; }
+    float iw[3], sx[3], sy[3];
+    for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5f + .5f) * g->W - .5f; sy[k] = (.5f - p[k].c[1] * iw[k] * .5f) * g->H - .5f; }
+    float mx = fminf(sx[0], fminf(sx[1], sx[2])), Mx = fmaxf(sx[0], fmaxf(sx[1], sx[2])), my = fminf(sy[0], fminf(sy[1], sy[2])), My = fmaxf(sy[0], fmaxf(sy[1], sy[2]));
+    int x0 = (int)ceilf(fmaxf(mx - 2, 0)), x1 = (int)floorf(fminf(Mx + 2, g->W - 1)), y0 = (int)ceilf(fmaxf(my - 2, g->y0)), y1 = (int)floorf(fminf(My + 2, g->y1 - 1));
+    float A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (x1 < x0 || y1 < y0 || fabsf(A) < 1e-12f) return;
+    float r = 1 / A, ax = (sy[2] - sy[0]) * r, ay = -(sx[2] - sx[0]) * r, bx = -(sy[1] - sy[0]) * r, by = (sx[1] - sx[0]) * r;
+    for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+        int64_t k = g->rank[(int64_t)y * g->W + x]; if (k < 0) continue;
+        for (int s = 0; s < g->n; s++) {
+            float dx = x + g->spot[2 * s] - sx[0], dy = y + g->spot[2 * s + 1] - sy[0], l1 = dx * ax + dy * ay, l2 = dx * bx + dy * by, l0 = 1 - l1 - l2;
+            if (l0 < -1e-5f || l1 < -1e-5f || l2 < -1e-5f) continue;
+            l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; float d = 1 / (l0 + l1 + l2); int64_t i = k * g->n + s;
+            float far = flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d;
+            if (far < g->z[i]) { g->z[i] = far; g->ib[i] = id; g->ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; g->vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
+        }
+    }
+}
+static void all(const float *tri, int64_t n, const float *M, const Grid *g_) {
     int flat = M[12] == 0 && M[13] == 0 && M[14] == 0;
-    for (int64_t i = 0; i < (int64_t)W * H; i++) { z[i] = INFINITY; ib[i] = -1; ub[i] = vb[i] = 0; }
     for (int64_t t = 0; t < n; t++) {
         V p[3]; int l = 1, R = 1, u = 1, o = 1, f = 1, in = 0; float d[3];
         for (int k = 0; k < 3; k++) {
@@ -38,15 +60,27 @@ API void raster(const float *tri, int64_t n, const float *M, int W, int H, int64
             l &= c[0] < -c[3]; R &= c[0] > c[3]; u &= c[1] < -c[3]; o &= c[1] > c[3]; f &= c[2] > c[3]; d[k] = c[2] + c[3]; in += d[k] > 0;
         }
         if (l | R | u | o | f || !in) continue;
-        if (in == 3) { one(p, t, flat, W, H, z, ib, ub, vb); continue; }
+        if (in == 3) { draw(p, t, flat, g_); continue; }
         V g[4]; int m = 0;
         for (int k = 0; k < 3; k++) {
             int j = (k + 1) % 3; if (d[k] > 0) g[m++] = p[k];
             if ((d[k] > 0) != (d[j] > 0)) { float s = d[k] / (d[k] - d[j]); for (int e = 0; e < 4; e++) g[m].c[e] = p[k].c[e] + s * (p[j].c[e] - p[k].c[e]); for (int e = 0; e < 3; e++) g[m].b[e] = p[k].b[e] + s * (p[j].b[e] - p[k].b[e]); m++; }
         }
-        for (int k = 1; k + 1 < m; k++) { V h[3] = {g[0], g[k], g[k + 1]}; one(h, t, flat, W, H, z, ib, ub, vb); }
+        for (int k = 1; k + 1 < m; k++) { V h[3] = {g[0], g[k], g[k + 1]}; draw(h, t, flat, g_); }
     }
+}
+API void raster(const float *tri, int64_t n, const float *M, int W, int H, int64_t *ib, float *ub, float *vb) {
+    float *z = malloc(sizeof(float) * W * H);
+    for (int64_t i = 0; i < (int64_t)W * H; i++) { z[i] = INFINITY; ib[i] = -1; ub[i] = vb[i] = 0; }
+    Grid g = {.W = W, .H = H, .y1 = H, .z = z, .ib = ib, .ub = ub, .vb = vb};
+    all(tri, n, M, &g);
     free(z);
+}
+// The same for several spots inside some of the pixels, in rows y0..y1. z must come filled with INFINITY, ib with -1.
+API void spots(const float *tri, int64_t n, const float *M, int W, int H, int y0, int y1, const int32_t *rank, const float *spot, int count,
+               float *z, int64_t *ib, float *ub, float *vb) {
+    Grid g = {W, H, y0, y1, count, rank, spot, z, ub, vb, ib};
+    all(tri, n, M, &g);
 }
 
 // Catmull-Rom lookup, clamped to the range of the four nearest pixels
@@ -147,13 +181,13 @@ API void pull(const int64_t *id, const float *u, const float *v, const int32_t *
 
 // Colour of single surface points in a key frame, for pixels on an outline. There the key frame shows a mix of two
 // objects, so the colour comes from the nearest pixels that show nothing but the wanted object (mix: 0 there).
-// px: pixels to do; id, u, v: visibility for one spot inside each pixel; owner: object per triangle; the rest as in pull.
-API void rim(const int64_t *px, int64_t n, const int64_t *id, const float *u, const float *v, const int32_t *owner, const int64_t *shift,
+// px: pixels to do; id, u, v: visibility for one spot inside each of them, step apart; owner: object per triangle; the rest as in pull.
+API void rim(const int64_t *px, int64_t n, int step, const int64_t *id, const float *u, const float *v, const int32_t *owner, const int64_t *shift,
              const int32_t *want, const float *tri, const double *M, const double *row, const double *ray, const int32_t *kobj, const float *kw,
              const float *knor, const uint8_t *mix, const float *img, int W, int H, int C, float *out, uint8_t *ok) {
     int flat = M[12] == 0 && M[13] == 0 && M[14] == 0;
     for (int64_t k = 0; k < n; k++) {
-        int64_t i = px[k], t = id[i];
+        int64_t i = px[k], m = k * step, t = id[m];
         int hit = t >= 0, o = hit ? owner[t] : -1, w = hit ? want[o] : -1;
         double x, y, d, h, N[3] = {0, 0, 0};
         ok[k] = 0;
@@ -161,7 +195,7 @@ API void rim(const int64_t *px, int64_t n, const int64_t *id, const float *u, co
         if (w == -2) continue;
         if (hit) {
             const float *q = tri + (t + shift[o]) * 9;
-            double a = u[i], b = v[i], e = 1 - a - b, p[3];
+            double a = u[m], b = v[m], e = 1 - a - b, p[3];
             for (int c = 0; c < 3; c++) p[c] = a * q[c] + b * q[3 + c] + e * q[6 + c];
             double g[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, f[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]}, L;
             for (int c = 0; c < 3; c++) N[c] = g[(c + 1) % 3] * f[(c + 2) % 3] - g[(c + 2) % 3] * f[(c + 1) % 3];
