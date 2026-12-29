@@ -384,6 +384,39 @@ class Render(unittest.TestCase):
         plane("leaf", (0, .2, 1.3), (2, 1.6), m)
         self.check(reuse=False)
 
+    def test_only_windows_count_as_glass(self):
+        """1.1 and 1.2 took cards of hair for windows and cut notches into their edges."""
+        def make(kind):
+            m = bpy.data.materials.new(kind)
+            m.use_nodes = True
+            n, l = m.node_tree.nodes, m.node_tree.links
+            p = n["Principled BSDF"]
+            t, f, x, g = (n.new(k) for k in ("ShaderNodeTexImage", "ShaderNodeFresnel", "ShaderNodeMixShader", "ShaderNodeMath"))
+            if kind == "alpha texture":
+                l.new(t.outputs["Alpha"], g.inputs[0]); l.new(g.outputs[0], p.inputs["Alpha"])
+            elif kind == "thin alpha":
+                p.inputs["Alpha"].default_value = .2
+            elif kind == "transmission":
+                p.inputs["Transmission Weight"].default_value = 1
+            elif kind in ("mixed by texture", "mixed by fresnel"):
+                l.new((t if "texture" in kind else f).outputs[0], x.inputs[0])
+                l.new(n.new("ShaderNodeBsdfTransparent").outputs[0], x.inputs[1]); l.new(p.outputs[0], x.inputs[2])
+            return m
+        for kind, window in (("alpha texture", False), ("mixed by texture", False), ("solid", False), ("thin alpha", True), ("transmission", True), ("mixed by fresnel", True)):
+            self.assertEqual(ft.clear(make(kind)), window, kind)
+
+    def test_hair_cards_move_with_the_card(self):
+        """Dark strands on a card in front of a patterned wall, camera passing: as good as without looking through."""
+        world()
+        m = material("strands", (.03, .02, .02))
+        n, l = m.node_tree.nodes, m.node_tree.links
+        c, t, r = n.new("ShaderNodeTexWave"), n.new("ShaderNodeTexCoord"), n.new("ShaderNodeValToRGB")
+        c.inputs["Scale"].default_value = 1.5
+        r.color_ramp.elements[0].position, r.color_ramp.elements[1].position = .45, .55
+        l.new(t.outputs["Object"], c.inputs["Vector"]); l.new(c.outputs["Fac"], r.inputs[0]); l.new(r.outputs[0], n["Principled BSDF"].inputs["Alpha"])
+        plane("strands", (0, 1.2, 1.3), (1.2, 1.2), m)
+        self.check(limit=LIMIT if bpy.context.scene.render.use_motion_blur else 5, reuse=False)
+
     def test_glass_in_front(self):
         world()
         cube("glass", (.1, 1.2, 1.2), (.9, .5, 1.2), material("glass", (1, 1, 1), rough=0., glass=1.))

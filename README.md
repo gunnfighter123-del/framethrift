@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.2.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.2.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
@@ -59,7 +59,9 @@ We also use it on a short film of our own: vertical 720x1280, 12 samples, charac
 | Hair | 46.4 dB | 46.8 dB | 48.5 dB |
 | Flickering lamp and a torch | 47.8 dB | **48.6 dB** | 48.8 dB |
 
-One run and six frames per scene; differences below about 0.4 dB mean nothing here. So: clearly better in three scenes, a tie in three, worse under flickering light. Measured with 1.1, the still room and the particles with 1.2. In the mirror scene framethrift left far fewer visible blotches (0.09% of 8x8 blocks against 0.63%). In the tie scenes the picture with fewer samples flickered slightly less from frame to frame. The program was tuned on the still room, glass, hair and particles; the other three were only measured. For hair, `--threshold 0.035` brought the result level (47.0 against 47.0 dB) at 2.0x instead of 2.2x. Dithering was off on both sides.
+One run and six frames per scene; differences below about 0.4 dB mean nothing here. The particle result does not hold everywhere. In a second particle scene, made by another tester, 400 reflecting snowflakes in a night street with a fast camera and depth of field, framethrift took 146 s instead of 222 s, but a full render with fewer samples was closer to the truth in the same time (40.2 against 38.1 dB). Most of the error sat on the flakes, which are not denoised.
+
+In the table: clearly better in three scenes, a tie in three, worse under flickering light. Measured with 1.1, the still room and the particles with 1.2. In the mirror scene framethrift left far fewer visible blotches (0.09% of 8x8 blocks against 0.63%). In the tie scenes the picture with fewer samples flickered slightly less from frame to frame. The program was tuned on the still room, glass, hair and particles; the other three were only measured. For hair, `--threshold 0.035` brought the result level (47.0 against 47.0 dB) at 2.0x instead of 2.2x. Dithering was off on both sides.
 
 With few samples the balance is better. Three shots of our own film, 720x1280, 12 samples, one run each, four frames per shot, measured with 1.0.1 against an independent 128-sample render:
 
@@ -75,8 +77,8 @@ We have not made these comparisons on a GPU.
 
 1. **Visibility buffer.** For every pixel: which triangle it shows, and where inside that triangle. That gives the exact surface point behind the pixel, and where the same point was in the key frames, also for deforming meshes. A small C rasteriser does this in about a tenth of a second for 600,000 triangles. Without it, a 1-sample Cycles render does the same job in about two seconds.
 2. **Reuse.** The colour is read from the key frame before and the key frame after, and blended.
-   - *Outlines.* An edge moves by a fraction of a pixel, so its old pixels do not fit. Edges are drawn again from the geometry with the colours of the surfaces on both sides, but only where the same recipe reproduces the key frames themselves.
-   - *Glass.* What one sees through a window moves with the things behind it. Both possibilities are tried, and the one on which the key frames agree better is taken. Where that would lose a highlight on the glass, the spot is path traced.
+   - *Outlines.* An edge moves by a fraction of a pixel, so its old pixels do not fit. Edges are drawn again from the geometry with the colours of the surfaces on both sides, but only where the same recipe reproduces the key frames themselves, and not in shots that are mostly out of focus.
+   - *Glass.* What one sees through a window moves with the things behind it. Leaves, hair and other cards with a drawn outline do not count as windows. Both possibilities are tried, and the one on which the key frames agree better is taken. Where that would lose a highlight on the glass, the spot is path traced.
 3. **Self-check.** A cell of 8x8 pixels is rejected when
    - its surface was hidden or outside the picture in both key frames,
    - the two key frames disagree about its detail (reflections, glass, shadow edges),
@@ -149,7 +151,7 @@ framethrift.main(["--out", "frames", "--start", "1", "--end", "48"], seek=lambda
 python -m unittest discover tests        # needs pip install bpy; about six minutes
 ```
 
-`tests/test_core.py` checks the arithmetic, including that the C code and the numpy code agree. `tests/test_render.py` renders 41 small scenes both ways and compares every frame: shadows, a one-frame flash, glass, fog, depth of field, orthographic and shifted cameras, cuts, instances, simulations, resuming. `tests/test_render_motion.py` does the same with motion blur.
+`tests/test_core.py` checks the arithmetic, including that the C code and the numpy code agree. `tests/test_render.py` renders 42 small scenes both ways and compares every frame: shadows, a one-frame flash, glass, fog, depth of field, orthographic and shifted cameras, cuts, instances, simulations, resuming. `tests/test_render_motion.py` does the same with motion blur.
 
 ## The compiled part
 

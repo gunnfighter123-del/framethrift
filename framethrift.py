@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
@@ -160,13 +160,29 @@ def smoky(owner):
 
 
 def clear(material):
-    """Can one look through this material?"""
-    for n in material.node_tree.nodes if material and material.node_tree else ():
-        if n.type in ("BSDF_GLASS", "BSDF_REFRACTION", "BSDF_TRANSPARENT"):
+    """Can one look through this material, as through a window? Cards with a drawn outline (hair, lashes, leaves) are
+    not meant: what one sees of them moves with the card."""
+    def drawn(socket):
+        todo, seen = [q.from_node for q in socket.links], set()
+        while todo:
+            n = todo.pop()
+            if n.type.startswith("TEX_") and n.type != "TEX_COORD" or n.type in ("GROUP", "GROUP_INPUT", "ATTRIBUTE", "VERTEX_COLOR"):
+                return True
+            if n.name not in seen:
+                seen.add(n.name)
+                todo += [q.from_node for s in n.inputs for q in s.links]
+        return False
+    nodes = material.node_tree.nodes if material and material.node_tree else ()
+    for n in nodes:
+        if n.type in ("BSDF_GLASS", "BSDF_REFRACTION"):
+            return True
+        if n.type == "BSDF_TRANSPARENT" and not any(q.type == "MIX_SHADER" and drawn(q.inputs[0]) for q in nodes):
             return True
         if n.type == "BSDF_PRINCIPLED":
             t, a = n.inputs.get("Transmission Weight") or n.inputs.get("Transmission"), n.inputs["Alpha"]
-            if a.is_linked or a.default_value < 1 or t and (t.is_linked or t.default_value > 0):
+            if drawn(a) if a.is_linked else a.default_value < 1:
+                return not a.is_linked
+            if a.is_linked or t and (t.is_linked or t.default_value > 0):
                 return True
     return False
 
@@ -784,18 +800,22 @@ def outlines(img, T, A, B, limit, places):
     the mix of this frame. So see which surfaces are behind several spots of the pixel, and average their colours.
     The key frames show where that works: there the right answer is known."""
     C, near = img.shape[2], lambda F: np.flatnonzero(box_blur(F.mix.astype(np.float32), 1) > 0)      # the filter reaches one pixel further
+    edge = near(T)
+    if T.soft.ravel()[edge].mean() > .5 if len(edge) else True:
+        return                                     # mostly out of focus: nothing to gain, and it takes time
     for K in (A, B):
         if getattr(K, "layers", None) is None or K.layers.shape[2] != C + 1:
             look = K.img if K.look is None else K.look
             K.layers = np.ascontiguousarray(np.dstack([look, np.zeros(K.mix.shape)]), np.float32)
             px = near(K)
+            off = np.zeros(K.mix.shape, np.float32)
+            off.ravel()[px] = 1                    # out of focus: not worth looking at
+            px = px[~K.soft.ravel()[px]]
             if len(px):
                 c, n = surfaces(K, [(K, 1)], px, places)
-                off = np.zeros(K.mix.shape, np.float32)
                 off.ravel()[px] = np.where(n > .7, np.abs(tone(c[:, None, :3]) - tone(look.reshape(-1, C)[px][:, None, :3])).max((1, 2)), 1)
-                K.layers[..., C] = spread(off, 2)
-    px = near(T)
-    px = px[~T.soft.ravel()[px]]
+            K.layers[..., C] = spread(off, 2)
+    px = edge[~T.soft.ravel()[edge]]
     if len(px):
         t = (T.f - A.f) / (B.f - A.f)
         c, n = surfaces(T, [(A, 1 - t), (B, t)], px, places)
@@ -1138,8 +1158,11 @@ class Job:
 
     def combine(self, F, A, B):
         c = self.R.S.cycles
+        for K in (A, B, F):
+            if getattr(K, "soft", None) is None:
+                self.R.seek(K.f)
+                K.soft = box_blur((self.R.defocus(K.w) > .5).astype(np.float32), 1) > 0
         self.R.seek(F.f)
-        F.soft = box_blur((self.R.defocus(F.w) > .5).astype(np.float32), 1) > 0
         return combine(F, A, B, self.a.threshold, spots(c.pixel_filter_type, c.filter_width))
 
     def attempt(self, F, A, B):

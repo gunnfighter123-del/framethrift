@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.1 (2026-12-29)
+
+- Fixed: 1.1.0 and 1.2.0 took cards with an alpha texture (hair, lashes, leaves) for windows, which could cut notches into the edge of dark hair. Such cards move as they did in 1.0.1 again.
+- Added to the README: a snow scene in which framethrift is faster than a full render but worse than one with fewer samples.
+- Outlines are left alone in shots where most of them are out of focus. On our own film they gained nothing there and cost up to a second per frame.
+
 ## 1.2.0 (2026-12-29)
 
 - Many small moving things, such as dust, sparks or snow, are rendered on their own and laid over the picture. In a test room with 160 of them nothing could be reused before; now it takes 90 s instead of 262 s (CPU, 480x270, 64 samples, 25 frames), and is 2.2 dB closer to the truth than a full render with fewer samples in the same time. Not with fog, smoke or specks made of glass.
