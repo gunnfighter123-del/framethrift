@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0 (2026-12-29)
+
+- Many small moving things, such as dust, sparks or snow, are rendered on their own and laid over the picture. In a test room with 160 of them nothing could be reused before; now it takes 90 s instead of 262 s (CPU, 480x270, 64 samples, 25 frames), and is 2.2 dB closer to the truth than a full render with fewer samples in the same time. Not with fog, smoke or specks made of glass.
+- The PNG files are dithered as the scene asks for. Before, dark gradients could show bands that a normal render does not have.
+- Five more tests.
+
 ## 1.1.0 (2026-12-29)
 
 - Outlines are drawn again from the geometry instead of being moved with the picture. In a still room the error against the truth fell by 0.7 dB at nearly the same speed.

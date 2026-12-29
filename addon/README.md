@@ -8,7 +8,7 @@ Renders the animation of the open scene with framethrift, from a panel. No comma
 
 Needs Blender 4.5 or newer.
 
-1. Download [framethrift-1.1.0.zip](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.1.0.zip). Do not unpack it.
+1. Download [framethrift-1.2.0.zip](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.2.0.zip). Do not unpack it.
 2. In Blender: *Edit > Preferences > Add-ons*, the small arrow at the top right, *Install from Disk...*, pick the zip.
    Dragging the zip into the Blender window works as well.
 3. The panel is in the *Render* tab of the properties, and in the sidebar of the 3D view (press **N**), tab *framethrift*.

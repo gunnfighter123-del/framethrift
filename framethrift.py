@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CELL = 8            # repair granularity, pixels
 PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
