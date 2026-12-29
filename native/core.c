@@ -144,3 +144,52 @@ API void pull(const int64_t *id, const float *u, const float *v, const int32_t *
         sample(img, W, H, C, &px, &py, 1, out + i * C);
     }
 }
+
+// Colour of single surface points in a key frame, for pixels on an outline. There the key frame shows a mix of two
+// objects, so the colour comes from the nearest pixels that show nothing but the wanted object (mix: 0 there).
+// px: pixels to do; id, u, v: visibility for one spot inside each pixel; owner: object per triangle; the rest as in pull.
+API void rim(const int64_t *px, int64_t n, const int64_t *id, const float *u, const float *v, const int32_t *owner, const int64_t *shift,
+             const int32_t *want, const float *tri, const double *M, const double *row, const double *ray, const int32_t *kobj, const float *kw,
+             const float *knor, const uint8_t *mix, const float *img, int W, int H, int C, float *out, uint8_t *ok) {
+    int flat = M[12] == 0 && M[13] == 0 && M[14] == 0;
+    for (int64_t k = 0; k < n; k++) {
+        int64_t i = px[k], t = id[i];
+        int hit = t >= 0, o = hit ? owner[t] : -1, w = hit ? want[o] : -1;
+        double x, y, d, h, N[3] = {0, 0, 0};
+        ok[k] = 0;
+        for (int c = 0; c < C; c++) out[k * C + c] = 0;
+        if (w == -2) continue;
+        if (hit) {
+            const float *q = tri + (t + shift[o]) * 9;
+            double a = u[i], b = v[i], e = 1 - a - b, p[3];
+            for (int c = 0; c < 3; c++) p[c] = a * q[c] + b * q[3 + c] + e * q[6 + c];
+            double g[3] = {q[3] - q[0], q[4] - q[1], q[5] - q[2]}, f[3] = {q[6] - q[0], q[7] - q[1], q[8] - q[2]}, L;
+            for (int c = 0; c < 3; c++) N[c] = g[(c + 1) % 3] * f[(c + 2) % 3] - g[(c + 2) % 3] * f[(c + 1) % 3];
+            L = sqrt(N[0] * N[0] + N[1] * N[1] + N[2] * N[2]) + 1e-30;
+            for (int c = 0; c < 3; c++) N[c] /= L;
+            x = M[0] * p[0] + M[1] * p[1] + M[2] * p[2] + M[3]; y = M[4] * p[0] + M[5] * p[1] + M[6] * p[2] + M[7];
+            h = M[12] * p[0] + M[13] * p[1] + M[14] * p[2] + M[15]; d = row[0] * p[0] + row[1] * p[1] + row[2] * p[2] + row[3];
+        } else {
+            double sx = (i % W + .5) / W * 2 - 1, sy = 1 - (i / W + .5) / H * 2, p[3];
+            for (int c = 0; c < 3; c++) p[c] = ray[c * 4] * sx + ray[c * 4 + 1] * sy + ray[c * 4 + 2];
+            x = M[0] * p[0] + M[1] * p[1] + M[2] * p[2]; y = M[4] * p[0] + M[5] * p[1] + M[6] * p[2];
+            h = d = M[12] * p[0] + M[13] * p[1] + M[14] * p[2];
+            if (flat) { x = sx; y = sy; h = d = 1; }
+        }
+        if (h < 1e-9) continue;
+        x = (x / h * .5 + .5) * W - .5; y = (.5 - y / h * .5) * H - .5;
+        if (!(x > -1 && x < W && y > -1 && y < H)) continue;
+        int cx = (int)floor(x + .5), cy = (int)floor(y + .5);
+        float sum = 0;
+        for (int yy = cy - 2; yy <= cy + 2; yy++) for (int xx = cx - 2; xx <= cx + 2; xx++) {
+            if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+            int64_t q = (int64_t)yy * W + xx;
+            if (kobj[q] != w || mix[q] || (hit && (fabs(kw[q] - d) > .03 * fabs(d) || knor[q * 3] * N[0] + knor[q * 3 + 1] * N[1] + knor[q * 3 + 2] * N[2] < .8))) continue;
+            double r = (xx - x) * (xx - x) + (yy - y) * (yy - y);
+            float g = (float)exp(-r * 1.5) + 1e-6f;
+            for (int c = 0; c < C; c++) out[k * C + c] += g * img[q * C + c];
+            sum += g;
+        }
+        if (sum > 0) { ok[k] = 1; for (int c = 0; c < C; c++) out[k * C + c] /= sum; }
+    }
+}

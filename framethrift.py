@@ -50,9 +50,10 @@ def load_native():
         lib.blur.argtypes = [p, i, i, i, i, p]
         try:
             lib.pull.argtypes = [p] * 13 + [i, i, i, i, i, p, p]
+            lib.rim.argtypes = [p, n] + [p] * 15 + [i, i, i, p, p]
         except AttributeError:
             return None
-        lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = None
+        lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = lib.rim.restype = None
     return lib
 
 
@@ -414,6 +415,20 @@ class Renderer:
         lens = cd.lens * 1e-3 / (2 * dof.aperture_fstop)
         return max(near, 1 / (1 / focus + BLUR / (max(lens, 1e-9) * cd.lens / min(cd.sensor_width, cd.sensor_height) * fov)))
 
+    def defocus(self, w):
+        """Radius of the blur by depth of field in pixels, for things at distance w."""
+        cam = self.S.camera.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        cd = cam.data
+        if not cd.dof.use_dof:
+            return np.zeros_like(w)
+        focus = cd.dof.focus_distance
+        if cd.dof.focus_object:
+            focus = abs((cam.matrix_world.normalized().inverted() @ cd.dof.focus_object.matrix_world.translation).z)
+        big, focus = max(self.W, self.H), max(focus, 1e-6)
+        if cd.type == "ORTHO":
+            return np.full_like(w, np.inf)
+        return cd.lens * 1e-3 / (2 * cd.dof.aperture_fstop) * np.abs(1 / focus - 1 / np.maximum(w, 1e-6)) * cd.lens / min(cd.sensor_width, cd.sensor_height) * big
+
     def place(self, co):
         """World coordinates of the mask to coordinates in its object."""
         return co
@@ -497,26 +512,41 @@ class Frame:
         row = distance(self.M)
         self.w[self.hit] = p @ row[:3] + row[3]
         self.keys = list(self.geo.table)
+        # pixels on an outline: two objects mix there, or two layers or sides of one object
+        tri = self.geo.tri[i]
+        n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+        self.nor = np.zeros((*self.id.shape, 3), np.float32)
+        self.nor[self.hit] = n / (np.linalg.norm(n, axis=1, keepdims=True) + 1e-30)
+        self.mix = np.zeros(self.id.shape, bool)
+        for a, b in ((np.s_[1:], np.s_[:-1]), (np.s_[:, 1:], np.s_[:, :-1])):
+            with np.errstate(invalid="ignore"):
+                edge = (self.obj[a] != self.obj[b]) | (np.abs(self.w[a] - self.w[b]) > .05 * np.abs(self.w[a])) | ((self.nor[a] * self.nor[b]).sum(-1) < .8) & self.hit[a]
+            self.mix[a] |= edge
+            self.mix[b] |= edge
 
 
-def pull_native(T, K):
-    H, W = T.id.shape
-    img = np.ascontiguousarray(K.img if K.look is None else K.look, np.float32)
+def links(T, K, M):
+    """What the C loops need to find the points of frame T, seen through matrix M, in key frame K."""
     known = [k in K.geo.table and K.geo.table[k][1] == n for k, (_, n) in T.geo.table.items()]
     place = {k: i for i, k in enumerate(K.keys)}
     want = np.array([place[k] if q else -2 for k, q in zip(T.geo.table, known)] + [0], np.int32)
     shift = np.array([K.geo.table[k][0] - s if q else 0 for (k, (s, _)), q in zip(T.geo.table.items(), known)] + [0], np.int64)
     # direction behind a pixel of the background: between two points on its ray, a and b, linear in the pixel position
-    inv, ray = np.linalg.inv(T.M.astype(np.float64)), np.zeros((3, 4))
-    if np.abs(T.M[3, :3]).max() > 1e-9:
+    inv, ray = np.linalg.inv(M.astype(np.float64)), np.zeros((3, 4))
+    if np.abs(M[3, :3]).max() > 1e-9:
         eye = inv @ [0, 0, 1, 0]
         ray[:, :3] = inv[:3][:, [0, 1, 3]] + np.outer(-eye[:3] / eye[3], inv[3, [0, 1, 3]])
     else:
         ray[:, 2] = inv[:3, 2]
-    M, row = np.ascontiguousarray(K.M, np.float64), np.ascontiguousarray(distance(K.M), np.float64)
+    return [np.ascontiguousarray(q, t) for q, t in ((shift, np.int64), (want, np.int32), (K.geo.tri, np.float32), (K.M, np.float64),
+                                                    (distance(K.M), np.float64), (ray, np.float64), (K.obj, np.int32), (K.w, np.float32))]
+
+
+def pull_native(T, K):
+    H, W = T.id.shape
+    img = np.ascontiguousarray(K.img if K.look is None else K.look, np.float32)
     out, ok = np.empty((H, W, img.shape[2]), np.float32), np.empty((H, W), np.uint8)
-    ptr = [np.ascontiguousarray(q, t) for q, t in ((T.id, np.int64), (T.u, np.float32), (T.v, np.float32), (T.obj, np.int32), (shift, np.int64),
-           (want, np.int32), (K.geo.tri, np.float32), (M, np.float64), (row, np.float64), (ray, np.float64), (K.obj, np.int32), (K.w, np.float32), (img, np.float32))]
+    ptr = [np.ascontiguousarray(q, t) for q, t in ((T.id, np.int64), (T.u, np.float32), (T.v, np.float32), (T.obj, np.int32))] + links(T, K, T.M) + [img]
     each(lambda y: NATIVE.pull(*(q.ctypes.data for q in ptr), W, H, img.shape[2], y.start, y.stop, out.ctypes.data, ok.ctypes.data), H)
     return out, ok.astype(bool)
 
@@ -580,7 +610,71 @@ def mend(img, hole, obj):
     hole[y[ok], x[ok]] = False
 
 
-def combine(T, A, B, limit):
+def spots(kind, width):
+    """Places inside a pixel, spread like the pixel filter of Cycles, so that all of them count the same."""
+    n, q = 16, np.linspace(-.5, .5, 1001)
+    if kind == "BOX":
+        g, width = np.ones_like(q), 1.
+    elif kind == "GAUSSIAN":
+        g, width = np.exp(-18 * q * q), width * 3
+    else:
+        width *= 2
+        a = 2 * np.pi * (q + .5)
+        g = .35875 - .48829 * np.cos(a) + .14128 * np.cos(2 * a) - .01168 * np.cos(3 * a)
+    c = np.cumsum(g)
+    c = (c - c[0]) / (c[-1] - c[0])
+    k = np.arange(n)
+    return np.stack([np.interp((k + .5) / n, c, q), np.interp((k * .6180339887 + .5) % 1, c, q)], 1) * width
+
+
+def surfaces(T, keys, px, places):
+    """Colour of the pixels px of frame T from the surfaces behind several spots of each, and how many spots were found."""
+    H, W = T.id.shape
+    C = keys[0][0].layers.shape[2]
+    owner = np.append(T.geo.owner(), 0).astype(np.int32)
+
+    def spot(q):
+        M = T.M.copy()
+        M[0] -= 2 * q[0] / W * M[3]
+        M[1] += 2 * q[1] / H * M[3]
+        see, color, weight = raster(T.geo.tri, M, W, H), 0, 0
+        for K, w in keys:
+            ptr = [px, *see, owner] + links(T, K, M) + [K.nor, np.ascontiguousarray(K.mix, np.uint8), K.layers]
+            out, ok = np.empty((len(px), C), np.float32), np.empty(len(px), np.uint8)
+            NATIVE.rim(ptr[0].ctypes.data, len(px), *(x.ctypes.data for x in ptr[1:]), W, H, C, out.ctypes.data, ok.ctypes.data)
+            w = (ok * (w + 1e-6)).astype(np.float32)[:, None]
+            color, weight = color + out * w, weight + w
+        return color / np.maximum(weight, 1e-9), (weight[:, 0] > 0).astype(np.float32)
+    color, found = 0, 0
+    for c, n in POOL.map(spot, places):
+        color, found = color + c, found + n
+    return color / np.maximum(found, 1)[:, None], found / len(places)
+
+
+def outlines(img, T, A, B, limit, places):
+    """Smooth the outlines of objects anew. A pixel on an outline mixes two surfaces, and the mix of a key frame is not
+    the mix of this frame. So see which surfaces are behind several spots of the pixel, and average their colours.
+    The key frames show where that works: there the right answer is known."""
+    C = img.shape[2]
+    for K in (A, B):
+        if getattr(K, "layers", None) is None or K.layers.shape[2] != C + 1:
+            look = K.img if K.look is None else K.look
+            K.layers = np.ascontiguousarray(np.dstack([look, np.zeros(K.mix.shape)]), np.float32)
+            px = np.flatnonzero(K.mix)
+            if len(px):
+                c, n = surfaces(K, [(K, 1)], px, places)
+                off = np.zeros(K.mix.shape, np.float32)
+                off.ravel()[px] = np.where(n > .7, np.abs(tone(c[:, None, :3]) - tone(look.reshape(-1, C)[px][:, None, :3])).max((1, 2)), 1)
+                K.layers[..., C] = spread(off, 2)
+    px = np.flatnonzero(T.mix & ~T.soft)
+    if len(px):
+        t = (T.f - A.f) / (B.f - A.f)
+        c, n = surfaces(T, [(A, 1 - t), (B, t)], px, places)
+        good = (n > .7) & (c[:, C] < limit)
+        img.reshape(-1, C)[px[good]] = c[good, :C]
+
+
+def combine(T, A, B, limit, places=None):
     H, W = T.id.shape
     t = (T.f - A.f) / (B.f - A.f)
     (ca, oa), (cb, ob) = pull(T, A), pull(T, B)
@@ -624,6 +718,8 @@ def combine(T, A, B, limit):
     todo = hole.copy()
     for _ in range(2):
         mend(img, todo, T.obj)
+    if NATIVE and places is not None:
+        outlines(img, T, A, B, limit, places)
     return img, hole, moved
 
 
@@ -857,7 +953,10 @@ class Job:
         self.overhead = min(.9, (time.time() - t) / self.t_full)
 
     def combine(self, F, A, B):
-        return combine(F, A, B, self.a.threshold)
+        c = self.R.S.cycles
+        self.R.seek(F.f)
+        F.soft = box_blur((self.R.defocus(F.w) > .5).astype(np.float32), 1) > 0
+        return combine(F, A, B, self.a.threshold, spots(c.pixel_filter_type, c.filter_width))
 
     def attempt(self, F, A, B):
         """Reuse what can be reused. Returns the bad cells and the share of the frame to path trace."""
