@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.0 (2026-12-29)
+
+- Outlines are drawn again from the geometry instead of being moved with the picture. In a still room the error against the truth fell by 0.7 dB at nearly the same speed.
+- What lies behind clear glass moves with its own position instead of the glass's. A test scene with a window pane and glass balls went from 2.2x to 2.4x, and from 43.0 to 43.6 dB.
+- Compared with a full render whose samples were cut to take the same time, framethrift is now better in two of six test scenes, level in three and worse in one (flickering light). With 1.0 it was worse in three.
+- Finding the reusable pixels takes about 0.1 s longer per frame at 480x270 on a CPU. Not timed on a GPU.
+
 ## 1.0.1 (2026-12-29)
 
 - Smoke, clouds and other volumes with structure are never reused. 1.0.0 smeared their fine detail: in a test scene its frames were further from the truth than a full render with an eighth of the samples. Such areas are now path traced in every frame, so smoke that fills the picture gains nothing.

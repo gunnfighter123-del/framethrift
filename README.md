@@ -12,13 +12,13 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.1.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
 ### On a GPU
 
-RTX 3060, OptiX, Windows, Blender 4.5.10, 25 frames at 1920x1080. One run each. Both sides denoise on the GPU. Times include everything the tool does.
+RTX 3060, OptiX, Windows, Blender 4.5.10, 25 frames at 1920x1080. One run each, measured with version 1.0; 1.1 has not been timed on a GPU. Both sides denoise on the GPU. Times include everything the tool does.
 
 | Scene | Samples | Full render | framethrift | Speed | Path traced | PSNR vs full render | Two full renders |
 |---|---|---|---|---|---|---|---|
@@ -32,7 +32,7 @@ The cheaper the frame, the smaller the gain, because finding the reusable pixels
 
 ### On a CPU
 
-25 frames, 640x360, 64 samples with denoising, 4 CPU cores, Blender 5.2.6. One run each. Times include everything the tool does.
+25 frames, 640x360, 64 samples with denoising, 4 CPU cores, Blender 5.2.6. One run each, measured with version 1.0. An independent run of the first scene on another computer gave 3.3x. Times include everything the tool does.
 
 | Scene | Full render | framethrift | Speed | Path traced | PSNR vs full render | Two full renders | Optical flow |
 |---|---|---|---|---|---|---|---|
@@ -43,29 +43,39 @@ The cheaper the frame, the smaller the gain, because finding the reusable pixels
 - *Two full renders* compares two complete renders that differ only in their noise seed. It shows how much ordinary render noise alone changes the picture. The second scene stays below it: the light keeps moving there, and reused areas lag a little in brightness. Lower `--threshold` if that matters to you.
 - *Optical flow* is the usual shortcut (frames guessed from the images alone, here OpenCV DIS), given as many key frames as framethrift's path tracing budget would buy. RIFE was not tested.
 - Quality is measured only on frames that are not key frames. framethrift and the full render use the same noise seed, here and in the GPU table, so repaired pixels are compared with nearly the same samples. That flatters the PSNR, while *two full renders* have different noise. Read the two columns as a rough guide, not as a contest.
-- Six more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x, hair 2.1x, a flickering lamp and a torch 1.1x, a cloud of glowing particles 1.0x (nothing reused, every frame rendered in full).
+- Six more scenes at 480x270, 64 samples, 25 frames, on another computer, each a room with a moving camera and one difficult thing in it: nothing difficult 3.3x, a television showing static 3.1x, glass 2.3x (2.4x with 1.1), hair 2.1x, a flickering lamp and a torch 1.1x, a cloud of glowing particles 1.0x (nothing reused, every frame rendered in full).
 
 We also use it on a short film of our own: vertical 720x1280, 12 samples, characters, depth of field, three shots of 13 frames on the same CPU. Those took 1.6x, 1.9x and 2.9x less time. Another shot, a hard cut followed by a running figure, gained nothing (1.0x, measured at 360x640 with a slightly older version).
 
 **Would fewer samples not do the same?** Often, yes. Try that first. We compared framethrift with a full render whose sample count was cut until it took the same time, and judged both against an independent render with many more samples and another noise seed.
 
-| 480x270, 64 samples, denoised, CPU | framethrift | Fewer samples, same time |
-|---|---|---|
-| Still room | **46.2 dB** | 45.0 dB |
-| Television showing static | **48.9 dB** | 47.5 dB |
-| Mirror | 43.3 dB | 43.5 dB |
-| Glass | 43.0 dB | **43.5 dB** |
-| Hair | 46.0 dB | **47.1 dB** |
-| Flickering lamp and a torch | 47.7 dB | **49.7 dB** |
+| 480x270, 64 samples, denoised, CPU | framethrift 1.1 | Fewer samples, same time | All 64 samples |
+|---|---|---|---|
+| Television showing static | **50.0 dB** | 47.1 dB | 50.9 dB |
+| Still room | **46.6 dB** | 46.0 dB | 47.9 dB |
+| Mirror | 43.8 dB | 43.6 dB | 44.9 dB |
+| Glass | 43.6 dB | 43.5 dB | 44.7 dB |
+| Hair | 46.4 dB | 46.8 dB | 48.5 dB |
+| Flickering lamp and a torch | 47.8 dB | **48.6 dB** | 48.8 dB |
 
-One run and six frames per scene; differences below about 0.4 dB mean nothing here. In five of the six scenes the full render with fewer samples also flickered less. framethrift left fewer visible blotches in the mirror scene (0.09% of blocks against 0.66%) and the glass scene (0.04% against 0.15%). It was 1.5 to 2.7 dB behind the full 64-sample render.
+One run and six frames per scene; differences below about 0.4 dB mean nothing here. So: clearly better in two scenes, a tie in three, worse under flickering light. In the mirror scene framethrift left far fewer visible blotches (0.09% of 8x8 blocks against 0.63%). In the tie scenes the picture with fewer samples flickered slightly less from frame to frame. Version 1.1 was tuned on the still room, glass and hair; the other three were only measured. For hair, `--threshold 0.035` brought the result level (47.0 against 47.0 dB) at 2.0x instead of 2.2x. Dithering was off, because framethrift does not dither its PNG files.
 
-With very few samples the balance was different: on two shots of our film, at 12 samples and 360x640, framethrift was within 0.3 dB of the full render, while cutting the samples to about half cost 2 dB and flickered more. We have not made this comparison on a GPU.
+With few samples the balance is better. Three shots of our own film, 720x1280, 12 samples, one run each, four frames per shot, measured with 1.0.1 against an independent 128-sample render:
+
+| Shot | Speed | framethrift 1.0.1 | Fewer samples, same time | All 12 samples |
+|---|---|---|---|---|
+| Desk | 1.8x | **40.1 dB** | 37.8 dB | 39.9 dB |
+| Moving hands | 1.6x | 37.8 dB | 37.4 dB | 39.1 dB |
+| Quiet third shot | 2.8x | **42.5 dB** | 39.4 dB | 42.4 dB |
+
+We have not made these comparisons on a GPU.
 
 ## How it works
 
 1. **Visibility buffer.** For every pixel: which triangle it shows, and where inside that triangle. That gives the exact surface point behind the pixel, and where the same point was in the key frames, also for deforming meshes. A small C rasteriser does this in about a tenth of a second for 600,000 triangles. Without it, a 1-sample Cycles render does the same job in about two seconds.
 2. **Reuse.** The colour is read from the key frame before and the key frame after, and blended.
+   - *Outlines.* An edge moves by a fraction of a pixel, so its old pixels do not fit. Edges are drawn again from the geometry with the colours of the surfaces on both sides, but only where the same recipe reproduces the key frames themselves.
+   - *Glass.* What one sees through a window moves with the things behind it. Both possibilities are tried, and the one on which the key frames agree better is taken. Where that would lose a highlight on the glass, the spot is path traced.
 3. **Self-check.** A cell of 8x8 pixels is rejected when
    - its surface was hidden or outside the picture in both key frames,
    - the two key frames disagree about its detail (reflections, glass, shadow edges),
@@ -140,7 +150,7 @@ python -m unittest discover tests        # needs pip install bpy; about six minu
 
 ## The compiled part
 
-`native/core.c` holds the per-pixel loops, in about 100 lines of C. The folder also holds binaries for Windows and Linux (x64) and macOS (x64, arm64), so you do not need a compiler. `native/build.sh` rebuilds all of them with `pip install ziglang`. If the binary cannot be loaded, or with `FRAMETHRIFT_NATIVE=0`, numpy and Cycles do the same work, only slower. The macOS binaries have never been run.
+`native/core.c` holds the per-pixel loops, in about 200 lines of C. The folder also holds binaries for Windows and Linux (x64) and macOS (x64, arm64), so you do not need a compiler. `native/build.sh` rebuilds all of them with `pip install ziglang`. If the binary cannot be loaded, or with `FRAMETHRIFT_NATIVE=0`, numpy and Cycles do the same work, only slower. The macOS binaries have never been run.
 
 ## Reproduce the numbers
 
