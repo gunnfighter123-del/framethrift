@@ -45,6 +45,46 @@ A lamp that flickers at random, walk, 25 frames: 4 views in two lamp groups, 8 r
 Plain Cycles with 24 samples takes about as long and reaches 47.4 dB, with the same flicker: V2 loses there.
 The other tables were made with 8 first rays. The new default has not been timed on a graphics card.
 
+## Second stage: partial views and a method per shot
+
+Cloud CPU, 270 pixels on the short side, 37 frames for walk, mirror and chaos, 49 for the others, one seed, PSNR on 6 to 8 frames against 256
+samples. Settings of 64 samples a frame. No SSIM, LPIPS or ghosting measured. The hospital scenes are not in this repository.
+
+`--partial` renders only the changed parts of the views between the first ones. It is an experiment that did not pay (total seconds / dB):
+
+| Scene | Whole views | Partial views |
+|---|---|---|
+| walk | 39.1 / 43.96 | 67.4 / 44.51 |
+| ses | 39.1 / 41.58 | 45.7 / 41.19 |
+| masa | 194.7 / 38.47 | 214.3 / 37.80 |
+| eller | 271.7 / 37.49 | 361.4 / 37.35 |
+| mirror | 118.7 / 44.81 | 89.6 / 40.46 |
+| chaos | 200.8 / 34.81 | 233.0 / 34.80 |
+
+`--method auto` (default) looks at small renders first and works out what V2 would cost, in samples per frame of plain Cycles. Above
+`--turn` it renders the shot with plain Cycles instead.
+
+| Scene | Price | V2 | Plain Cycles | Samples | Better |
+|---|---|---|---|---|---|
+| walk | 4 | 43.96 dB | 43.56 dB | 11 | V2 |
+| ses | 4 | 41.58 dB | 36.78 dB | 5 | V2 |
+| not (unseen) | 8 | 37.09 dB | 35.26 dB | 8 | V2 |
+| masa | 10 | 38.47 dB | 35.00 dB | 11 | V2 |
+| eller | 10 | 37.49 dB | 36.19 dB | 15 | V2 |
+| iki (unseen) | 13 | 36.86 dB | 35.10 dB | 14 | V2 |
+| mirror | 15 | 44.81 dB | 48.46 dB | 24 | Cycles |
+| kart (unseen) | 23 | 38.02 dB | 39.10 dB | 22 | Cycles |
+| chaos | 37 | 34.81 dB | 37.98 dB | 52 | Cycles |
+
+Samples follow from the number of views and stand for equal time on the RTX 3060; that is a calculation, not a timing. On this CPU,
+where the lens rays weigh more, equal time is 20 samples on masa (36.52 dB) and 36 on eller (38.35 dB, so Cycles wins there).
+The threshold was 12, set on the six known scenes. On the three unseen ones it was right twice and wrong on iki. It is 14 now, which fits
+all nine because it was moved after seeing them. That is not a test: it needs new shots.
+
+Also changed: the scene is read in one pass (637,000 triangles, 10 frames: 6.05 s before, 2.77 s now; kart still needs 2.8 s a frame),
+views kept with `--views` carry a fingerprint of the scene (12 frames of walk: 39.0 s cold, 12.0 s warm, same pictures; a changed roughness
+renders again), and 8 instead of 16 candidates (mirror: .17 s against .66 s, as many views, no more left unseen).
+
 ## First tour on the RTX 3060
 
 1920x1080, Blender 4.5.10, OptiX, 15 values per line unless noted, medians in seconds. At commit 761f138, before subdivision levels were matched.
@@ -76,7 +116,7 @@ views and that they agree about is missed.
 
 ## Next
 
-0. Decide per shot: few views per frame, V2; otherwise plain Cycles with the samples that fit the time.
+0. Check the choice between V2 and plain Cycles on shots it has not seen, timed on the card.
 1. Finish `v2/bench/tour1.json` (only cost-chaos is left; finished jobs are skipped).
 2. Same scenes on the card at 1080p: V2, framethrift 1.0 and full renders against 1024 samples, at least 49 frames.
 3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.

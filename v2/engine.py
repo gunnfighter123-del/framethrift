@@ -32,6 +32,7 @@ class Views:
     z: wp.array(dtype=wp.float32, ndim=3)
     base: wp.array(dtype=wp.vec3, ndim=3)      # light without the lamps that change
     lamp: wp.array(dtype=wp.vec3, ndim=4)      # what each group of them adds: view, group
+    fresh: wp.array(dtype=wp.float32, ndim=3)  # 1 path traced for this view, 0 not at all, between them at the rim of a part
     ok: wp.array(dtype=wp.uint8, ndim=3)       # 0 nothing known, 1 next to an edge, 2 clean
     cam: wp.array(dtype=Cam)
     moving: wp.array(dtype=wp.vec3, ndim=2)    # corner points of the moving triangles when the view was made
@@ -45,6 +46,16 @@ class Scene:
     still_obj: wp.array(dtype=wp.int32)
     move_obj: wp.array(dtype=wp.int32)
     move_pts: wp.array(dtype=wp.vec3)
+
+
+@wp.struct
+class Near:
+    """The views a frame may ask: those before it, nearest first, then those after it, nearest first."""
+    view: wp.array(dtype=wp.int32)
+    time: wp.array(dtype=wp.float32)
+    n: wp.int32
+    before: wp.int32
+    now: wp.float32
 
 
 @wp.struct
@@ -127,6 +138,9 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
         return wp.vec4(0.0)
     x0 = int(wp.floor(x))
     y0 = int(wp.floor(y))
+    fresh = V.fresh[k, wp.clamp(int(y + 0.5), 0, H - 1), wp.clamp(int(x + 0.5), 0, W - 1)]
+    if fresh <= 0.0:
+        return wp.vec4(0.0)
     fx = x - float(x0)
     fy = y - float(y0)
     total = wp.vec3(0.0)
@@ -139,7 +153,7 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
         for i in range(2):
             xi = wp.clamp(x0 + i, 0, W - 1)
             yi = wp.clamp(y0 + j, 0, H - 1)
-            if V.ok[k, yi, xi] == wp.uint8(0) or V.obj[k, yi, xi] != h.obj:
+            if V.ok[k, yi, xi] == wp.uint8(0) or V.fresh[k, yi, xi] <= 0.0 or V.obj[k, yi, xi] != h.obj:
                 continue
             if h.obj >= 0:                                         # distance of the seen point from the plane of the surface
                 q = c.eye + direction(c, (float(xi) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(yi) + 0.5) / float(H) * 2.0) * V.z[k, yi, xi]
@@ -165,7 +179,7 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
             for i in range(4):
                 xi = wp.clamp(x0 + i - 1, 0, W - 1)
                 yi = wp.clamp(y0 + j - 1, 0, H - 1)
-                if V.obj[k, yi, xi] != h.obj or V.ok[k, yi, xi] == wp.uint8(0):
+                if V.obj[k, yi, xi] != h.obj or V.ok[k, yi, xi] == wp.uint8(0) or V.fresh[k, yi, xi] <= 0.0:
                     good = 0
                 t += V.rgb[k, yi, xi] * (wx[i] * wy[j])
         if good == 1:
@@ -173,7 +187,7 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
     trust = 1.0
     if clean == 0:
         trust = 0.02
-    return wp.vec4(r[0], r[1], r[2], trust)
+    return wp.vec4(r[0], r[1], r[2], trust * fresh)
 
 
 @wp.func
@@ -199,7 +213,7 @@ def near(V: Views, k: wp.int32, h: Hit) -> wp.vec4:
             b = x + i
             if a < 0 or b < 0 or a >= H or b >= W:
                 continue
-            if V.obj[k, a, b] != h.obj or V.ok[k, a, b] == wp.uint8(0) or wp.abs(V.z[k, a, b] - s[2]) > 0.05 * s[2]:
+            if V.obj[k, a, b] != h.obj or V.ok[k, a, b] == wp.uint8(0) or V.fresh[k, a, b] <= 0.0 or wp.abs(V.z[k, a, b] - s[2]) > 0.05 * s[2]:
                 continue
             w = 1.0 / (1.0 + float(i * i + j * j) * float(i * i + j * j))
             g = V.rgb[k, a, b]
@@ -209,33 +223,57 @@ def near(V: Views, k: wp.int32, h: Hit) -> wp.vec4:
     return wp.vec4(total[0] / total[3], total[1] / total[3], total[2] / total[3], 1.0)
 
 
+@wp.struct
+class Part:
+    rgb: wp.vec3
+    w: wp.float32          # how much was found, 0..1
+    time: wp.float32
+
+
 @wp.func
-def light(V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, h: Hit, sharp: wp.int32) -> wp.vec4:
-    """The two views around the frame in time are mixed; the others only help where both are blind."""
-    a = lookup(V, order[0], h, sharp)
-    wa = a[3] * (1.0 - blend)
-    b = wp.vec4(0.0)
-    if n > 1 and blend > 0.0:
-        b = lookup(V, order[1], h, sharp)
-    wb = b[3] * blend
-    if wa + wb > 0.004:
-        r = (a * wa + b * wb) / (wa + wb)
-        return wp.vec4(r[0], r[1], r[2], 1.0)
-    best = a
-    if b[3] > a[3]:
-        best = b
-    for i in range(1, n):
-        if best[3] > 0.5:
-            break
-        c = lookup(V, order[i], h, sharp)
-        if c[3] > best[3]:
-            best = c
-    if best[3] > 0.0:
-        return wp.vec4(best[0], best[1], best[2], 1.0)
-    for i in range(n):                                             # a ray without an answer would hand its share of the pixel to the other side of the edge
-        c = near(V, order[i], h)
-        if c[3] > 0.0:
-            return c
+def side(V: Views, o: Near, first: wp.int32, last: wp.int32, h: Hit, sharp: wp.int32) -> Part:
+    """Of the views on one side in time the nearest that really rendered this spot; where its part fades out, or it only knows
+    the spot from the edge of something, the next one shares."""
+    g = wp.vec3(0.0)
+    t = float(0.0)
+    left = float(1.0)
+    for i in range(first, last):
+        q = lookup(V, o.view[i], h, sharp)
+        if q[3] > 0.0:
+            w = left * q[3]
+            g += wp.vec3(q[0], q[1], q[2]) * w
+            t += o.time[i] * w
+            left = left - w
+            if left < 0.05:
+                break
+    r = Part()
+    r.w = 1.0 - left
+    if r.w > 0.0:
+        r.rgb = g / r.w
+        r.time = t / r.w
+    return r
+
+
+@wp.func
+def light(V: Views, o: Near, h: Hit, sharp: wp.int32) -> wp.vec4:
+    """The light a spot had before and after this frame, mixed by how far away in time each was rendered."""
+    a = side(V, o, 0, o.before, h, sharp)
+    if a.w > 0.9 and a.time >= o.now - 0.001:                      # this very frame was rendered
+        return wp.vec4(a.rgb[0], a.rgb[1], a.rgb[2], 1.0)
+    b = side(V, o, o.before, o.n, h, sharp)
+    wa = a.w
+    wb = b.w
+    if a.w > 0.0 and b.w > 0.0:
+        x = wp.clamp((o.now - a.time) / wp.max(b.time - a.time, 1e-3), 0.0, 1.0)
+        wa = a.w * (1.0 - x)
+        wb = b.w * x
+    if wa + wb > 0.0:
+        c = (a.rgb * wa + b.rgb * wb) / (wa + wb)
+        return wp.vec4(c[0], c[1], c[2], 1.0)
+    for i in range(o.n):                                           # a ray without an answer would hand its share of the pixel to the other side of the edge
+        q = near(V, o.view[i], h)
+        if q[3] > 0.0:
+            return q
     return wp.vec4(0.0)
 
 
@@ -287,11 +325,11 @@ def k_clean(obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32,
 
 
 @wp.kernel
-def k_first(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, W: wp.int32, H: wp.int32,
+def k_first(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
             out: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), tiles: wp.array(dtype=wp.float32, ndim=2)):
     y, x = wp.tid()
     h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
-    out[y, x] = light(V, order, n, blend, h, 1)
+    out[y, x] = light(V, o, h, 1)
     obj[y, x] = h.obj
     nrm[y, x] = h.n
     q = 0.0
@@ -372,14 +410,14 @@ def k_hard(obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32
 
 
 @wp.kernel
-def k_lens(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, W: wp.int32, H: wp.int32,
+def k_lens(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
            todo: wp.array(dtype=wp.vec2i), first: wp.int32, many: wp.int32, table: wp.array(dtype=wp.float32),
            acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2)):
     t = todo[wp.tid()]
     x = t[0]
     y = t[1]
     r = wp.rand_init(9781, y * W + x)                              # the same pattern in every frame: no flicker of its own
-    o = wp.vec4(wp.randf(r), wp.randf(r), wp.randf(r), wp.randf(r))
+    e4 = wp.vec4(wp.randf(r), wp.randf(r), wp.randf(r), wp.randf(r))
     a = acc[y, x]
     m = var[y, x]
     if first == 0:
@@ -387,13 +425,13 @@ def k_lens(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.in
         m = wp.vec3(0.0)
     for i in range(first, first + many):
         q = float(i) + 0.5                                         # additive recurrence in four dimensions
-        px = table[int(frac(o[0] + q * 0.8566748838545029) * 255.99)]
-        py = table[int(frac(o[1] + q * 0.7338918566271260) * 255.99)]
-        l = disk(frac(o[2] + q * 0.6287067210378087), frac(o[3] + q * 0.5385972572236101)) * c.lens
+        px = table[int(frac(e4[0] + q * 0.8566748838545029) * 255.99)]
+        py = table[int(frac(e4[1] + q * 0.7338918566271260) * 255.99)]
+        l = disk(frac(e4[2] + q * 0.6287067210378087), frac(e4[3] + q * 0.5385972572236101)) * c.lens
         d = direction(c, (float(x) + 0.5 + px) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5 + py) / float(H) * 2.0)
         off = wp.normalize(c.right) * l[0] + wp.normalize(c.up) * l[1]
         h = trace(s, c.eye + off, d - off / c.focus)
-        g = light(V, order, n, blend, h, 0)
+        g = light(V, o, h, 0)
         a += g
         e = tone(wp.vec3(g[0], g[1], g[2]))
         m += wp.vec3(e * g[3], e * e * g[3], 1.0)
@@ -509,52 +547,32 @@ def k_need(s: Scene, c: Cam, V: Views, i: wp.int32, j: wp.int32, W: wp.int32, H:
 
 
 @wp.kernel
-def k_fill(s: Scene, c: Cam, V: Views, order: wp.array(dtype=wp.int32), n: wp.int32, blend: wp.float32, W: wp.int32, H: wp.int32, out: wp.array(dtype=wp.vec4, ndim=2)):
+def k_fill(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32, out: wp.array(dtype=wp.vec4, ndim=2)):
     """A view put together from others."""
     y, x = wp.tid()
     h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
-    out[y, x] = light(V, order, n, blend, h, 1)
+    out[y, x] = light(V, o, h, 1)
 
 
 @wp.kernel
-def k_small(q: wp.array(dtype=wp.vec4, ndim=2), w: wp.int32, h: wp.int32, out: wp.array(dtype=wp.vec4, ndim=2)):
+def k_paste(rgb: wp.array(dtype=wp.vec3, ndim=2), fresh: wp.array(dtype=wp.float32, ndim=2), part: wp.array(dtype=wp.vec3, ndim=2), x0: wp.int32, y0: wp.int32, soft: wp.int32):
+    """A rendered rectangle; its rim counts less and less (not at the edge of the picture)."""
     y, x = wp.tid()
-    a = q[y, x]
-    if a[3] > 0.0:
-        a = wp.vec4(a[0], a[1], a[2], 1.0)
-    wp.atomic_add(out, y * h / q.shape[0], x * w / q.shape[1], a)
-
-
-@wp.kernel
-def k_paste(a: wp.array(dtype=wp.vec4, ndim=2), fresh: wp.array(dtype=wp.vec3, ndim=2), x0: wp.int32, y0: wp.int32, soft: wp.int32):
-    """A freshly rendered rectangle, its rim faded into what was there (not at the edge of the picture)."""
-    y, x = wp.tid()
-    h = fresh.shape[0]
-    w = fresh.shape[1]
+    h = part.shape[0]
+    w = part.shape[1]
     d = 1e6
     if x0 > 0:
         d = wp.min(d, float(x))
     if y0 > 0:
         d = wp.min(d, float(y))
-    if x0 + w < a.shape[1]:
+    if x0 + w < rgb.shape[1]:
         d = wp.min(d, float(w - 1 - x))
-    if y0 + h < a.shape[0]:
+    if y0 + h < rgb.shape[0]:
         d = wp.min(d, float(h - 1 - y))
-    q = a[y0 + y, x0 + x]
     t = wp.clamp((d - 4.0) / float(soft), 0.0, 1.0)               # the outermost pixels were denoised without neighbours
-    if q[3] <= 0.0:
-        t = 1.0
-    g = fresh[y, x] * t + wp.vec3(q[0], q[1], q[2]) * (1.0 - t)
-    a[y0 + y, x0 + x] = wp.vec4(g[0], g[1], g[2], 1.0)
-
-
-@wp.kernel
-def k_store(a: wp.array(dtype=wp.vec4, ndim=2), rgb: wp.array(dtype=wp.vec3, ndim=2), ok: wp.array(dtype=wp.uint8, ndim=2)):
-    y, x = wp.tid()
-    q = a[y, x]
-    rgb[y, x] = wp.vec3(q[0], q[1], q[2])
-    if q[3] <= 0.0:
-        ok[y, x] = wp.uint8(0)
+    if t > fresh[y0 + y, x0 + x]:
+        fresh[y0 + y, x0 + x] = t
+        rgb[y0 + y, x0 + x] = part[y, x]
 
 
 @wp.kernel
@@ -620,7 +638,7 @@ class Engine:
         W, H = size or (self.W, self.H)
         z = lambda t, *s: wp.zeros(s, dtype=t, device=self.d)
         V = Views()
-        V.rgb, V.obj, V.z, V.ok = z(wp.vec3, n, H, W), z(wp.int32, n, H, W), z(wp.float32, n, H, W), z(wp.uint8, n, H, W)
+        V.rgb, V.obj, V.z, V.ok, V.fresh = z(wp.vec3, n, H, W), z(wp.int32, n, H, W), z(wp.float32, n, H, W), z(wp.uint8, n, H, W), z(wp.float32, n, H, W)
         if lamps:
             V.base, V.lamp = z(wp.vec3, n, H, W), z(wp.vec3, n, lamps, H, W)
         V.cam, V.moving = z(Cam, n), z(wp.vec3, n, max(moving_points, 1))
@@ -632,6 +650,7 @@ class Engine:
         c = self.cam(cam)
         wp.launch(k_view, (H, W), [self.S, c, W, H, V.obj[k], V.z[k]], device=self.d)
         wp.launch(k_clean, (H, W), [V.obj[k], V.z[k], V.ok[k]], device=self.d)
+        V.fresh[k].fill_(1.)
         wp.copy(V.cam, wp.array([c], dtype=Cam, device=self.d), k, 0, 1)
         if self.S.has_move:
             wp.copy(V.moving[k], self.m1.points)
@@ -660,27 +679,31 @@ class Engine:
         wp.launch(k_need, q.shape, [self.S, self.cam(cam), V, i, j, self.W, self.H, gain, q], device=self.d)
         return q.numpy()
 
-    def guess(self, V, cam, order, blend):
+    def near(self, times, now):
+        """times: the frame each view was made for, in the order they are stored."""
+        i = np.arange(len(times))
+        t = np.asarray(times, float)
+        a, b = i[t <= now], i[t > now]
+        v = np.concatenate([a[np.argsort(-t[a], kind="stable")], b[np.argsort(t[b], kind="stable")]]).astype(np.int32)
+        o = Near()
+        o.view, o.time = wp.array(v, dtype=wp.int32, device=self.d), wp.array(t[v].astype(np.float32), dtype=wp.float32, device=self.d)
+        o.n, o.before, o.now = len(v), len(a), float(now)
+        return o
+
+    def guess(self, V, cam, times, now):
         """The view other views would give at this camera, without storing it."""
         H, W = V.obj.shape[1:]
-        o, q = wp.array(np.asarray(order, np.int32), device=self.d), wp.zeros((H, W), dtype=wp.vec4, device=self.d)
-        wp.launch(k_fill, (H, W), [self.S, self.cam(cam), V, o, len(order), float(blend), W, H, q], device=self.d)
+        q = wp.zeros((H, W), dtype=wp.vec4, device=self.d)
+        wp.launch(k_fill, (H, W), [self.S, self.cam(cam), V, self.near(times, now), W, H, q], device=self.d)
         return q
 
-    def small(self, q, size):
-        """Mean of a picture in cells, size = columns, rows. The fourth number is the share that is known."""
-        out = wp.zeros((size[1], size[0]), dtype=wp.vec4, device=self.d)
-        wp.launch(k_small, q.shape, [q, size[0], size[1], out], device=self.d)
-        x = out.numpy()
-        return x / np.maximum(np.histogram(np.arange(q.shape[0]) * size[1] // q.shape[0], size[1], (0, size[1]))[0][:, None, None] * np.histogram(np.arange(q.shape[1]) * size[0] // q.shape[1], size[0], (0, size[0]))[0][None, :, None], 1)
-
-    def patch(self, V, k, cam, q, pieces, soft=16):
-        """Stores the picture q from guess() as view k, with the freshly rendered pieces in it: (x, y, picture)."""
+    def patch(self, V, k, cam, pieces, soft=16):
+        """View k with only these parts rendered: (x, y, picture)."""
         self.record(V, k, cam)
+        V.fresh[k].zero_()
         for x, y, rgb in pieces:
-            new = wp.array(np.ascontiguousarray(rgb[..., :3], np.float32), dtype=wp.vec3, device=self.d)
-            wp.launch(k_paste, new.shape, [q, new, x, y, soft], device=self.d)
-        wp.launch(k_store, q.shape, [q, V.rgb[k], V.ok[k]], device=self.d)
+            part = wp.array(np.ascontiguousarray(rgb[..., :3], np.float32), dtype=wp.vec3, device=self.d)
+            wp.launch(k_paste, part.shape, [V.rgb[k], V.fresh[k], part, x, y, soft], device=self.d)
 
     def lens_rays(self, V, a, cam, todo, n, first, many, shutter):
         """Rays first..first+many for n pixels, spread over the moments the shutter is open."""
@@ -698,13 +721,12 @@ class Engine:
                 self.m1.refit()
             wp.launch(k_lens, n, a[:1] + [c] + a[2:] + [todo, first + m * k, k, self.table, self.acc, self.var], device=self.d)
 
-    def frame(self, V, cam, order, blend, first=8, most=32, limit=.004, blur=.35, shutter=None):
+    def frame(self, V, cam, times, now, first=8, most=32, limit=.004, blur=.35, shutter=None):
         """One output frame, linear light, left in GPU memory. Returns how many pixels needed how many lens rays.
         shutter: cameras and corner points of the moving triangles when it opens, half way, and when it closes."""
         W, H, d = self.W, self.H, self.d
         c = self.cam(cam)
-        o = wp.array(np.asarray(order, np.int32), device=d)
-        a = [self.S, c, V, o, len(order), float(blend), W, H]
+        a = [self.S, c, V, self.near(times, now), W, H]
         self.tiles.zero_()
         wp.launch(k_first, (H, W), a + [self.out, self.obj, self.inv, self.nrm, self.tiles], device=d)
         if shutter:
@@ -739,6 +761,12 @@ class Engine:
 
     def table_from(self, lut, lo, hi):
         self.lut, self.lo, self.hi = wp.array(lut, dtype=wp.vec3, device=self.d), lo, hi
+
+    def show(self, rgb):
+        """Takes a finished frame, linear light."""
+        x = np.ones((self.H, self.W, 4), np.float32)
+        x[..., :3] = rgb[..., :3]
+        wp.copy(self.out, wp.array(x, dtype=wp.vec4, device=self.d))
 
     def shown(self):
         """The frame as bytes, through the view transform."""

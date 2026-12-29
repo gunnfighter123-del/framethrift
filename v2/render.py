@@ -339,11 +339,16 @@ def plan(E, C, clock, film, a, pick, big, gain):
         seconds.append(round(time.perf_counter() - t, 3))
         return x
 
-    def keep(f, x):
+    def keep(f, x, boxes=None):
         k = slot[f] = len(slot)
         if film.table:
             E.pose(film.poses[f][0])
-        E.record(V, k, film.cams[f], x)
+        if boxes is None:
+            E.record(V, k, film.cams[f], x)
+        else:                                                  # the big view will know these parts only, so the small one may not know more
+            z = size[0] / big[0], size[1] / big[1]
+            cut = [(int(b[0] * z[0]), int(b[1] * z[1]), int(np.ceil(b[2] * z[0])), int(np.ceil(b[3] * z[1]))) for b in boxes]
+            E.patch(V, k, film.cams[f], [(b[0], b[1], x[b[1]:b[3], b[0]:b[2]]) for b in cut], soft=3)
         E.record(G, k, film.cams[f])
 
     for f in pick:
@@ -358,8 +363,7 @@ def plan(E, C, clock, film, a, pick, big, gain):
         m = (lo + hi) // 2
         real = look(m)
         near = [slot[p], slot[q]]
-        order = near + [slot[f] for f in sorted(slot, key=lambda f: abs(f - m)) if slot[f] not in near]
-        guess = E.guess(V, film.cams[m], order, (m - p) / (q - p)).numpy()
+        guess = E.guess(V, film.cams[m], list(slot), m).numpy()
         known = np.where(guess[..., 3:] > 0, guess[..., :3], real[..., :3])
         off = np.abs(cell(tile_mean(known, grid)) - cell(tile_mean(real[..., :3], grid))).max(-1)
         hidden = tile_mean(E.need(G, film.cams[m], *near, gain)[..., 2:3], grid)[..., 0]
@@ -373,11 +377,51 @@ def plan(E, C, clock, film, a, pick, big, gain):
         print(f"framethrift V2: plan {log[-1]}", flush=True)
         if boxes:
             out[m] = None if cost > a.whole else boxes
-            keep(m, real)
+            keep(m, real, out[m])
             todo += [(p, m, lo, m), (m, q, m, hi)]
         elif hi - lo > limit:                                  # fine here; look on both sides of it
             todo += [(p, q, lo, m), (p, q, m, hi)]
     return out, log, seconds
+
+
+def plan_whole(E, C, clock, film, a, pick, big, gain, lamps):
+    """Which frames to path trace whole, found with small renders: two neighbours that disagree about the light get one between.
+    An estimate, to choose the method: small pictures disagree a little more (.002 to .0035 where big ones say .0004 to .0007)."""
+    size = max(big[0] // a.probe, 64), max(big[1] // a.probe, 36)
+    n = min(len(film.frames), len(pick) * 3 + 2)
+    V = E.allot(n, len(film.poses[film.frames[0]][0]) * 3 if film.table else 0, size)
+    slot, log, seconds = {}, [], []
+
+    def keep(f):
+        clock("frame_set", film.seek, f)
+        t = time.perf_counter()
+        x = C.probe(clock, size)
+        seconds.append(round(time.perf_counter() - t, 3))
+        if film.table:
+            E.pose(film.poses[f][0])
+        E.record(V, slot.setdefault(f, len(slot)), film.cams[f], x)
+
+    for f in pick:
+        keep(f)
+    todo = list(zip(pick, pick[1:]))
+    while todo and len(slot) < n:
+        found = []
+        for p, q in todo:
+            if q - p > 1:
+                m = (p + q) // 2
+                if film.table:
+                    E.pose(film.poses[m][0])
+                x = E.need(V, film.cams[m], slot[p], slot[q], gain)
+                whole = dict(differ=round(float(x[..., 0].sum() / max(x[..., 1].sum(), 1)), 5), both=round(float(x[..., 1].mean()), 4), none=round(float(x[..., 2].mean()), 4))
+                log.append((p, m, q, whole))
+                found.append((whole["differ"], p, m, q))
+                print(f"framethrift V2: plan {log[-1]}", flush=True)
+        todo = []
+        for e, p, m, q in sorted(found, reverse=True):
+            if e > 2 * a.differ and len(slot) < n:
+                keep(m)
+                todo += [(p, m), (m, q)]
+    return {f: None for f in sorted(slot)}, log, seconds
 
 
 def tile_mean(x, grid):
@@ -399,6 +443,8 @@ class Cycles:
     def __init__(self, S, size, samples):
         self.S, self.tmp = S, tempfile.mkdtemp(prefix="ft2-")
         r = S.render
+        self.own = [(o, k, getattr(o, k)) for o, k in ((r, "use_motion_blur"), (r, "resolution_x"), (r, "resolution_y"), (r, "resolution_percentage"), (S.camera.data.dof, "use_dof"), (S.cycles, "filter_width"), (S.cycles, "samples"))]
+        self.lens = S.camera.data.dof.use_dof
         r.use_persistent_data, r.use_motion_blur, r.use_border = True, False, False
         r.resolution_x, r.resolution_y, r.resolution_percentage = *size, 100
         S.camera.data.dof.use_dof = False
@@ -426,7 +472,7 @@ class Cycles:
         bpy.data.images.remove(q)
         return px.reshape(n, n, n, 4)[..., :3].copy(), lo, hi
 
-    def path_trace(self, clock, box=None):
+    def path_trace(self, clock, box=None, lens=False):
         """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered."""
         r = self.S.render
         r.use_border = r.use_crop_to_border = box is not None
@@ -437,9 +483,20 @@ class Cycles:
         s = self.S.render.image_settings
         s.file_format, s.color_mode, s.color_depth, s.exr_codec = "OPEN_EXR", "RGBA", "16", "NONE"
         self.S.render.filepath = p
-        self.S.camera.data.dof.use_dof = False
+        self.S.camera.data.dof.use_dof = lens
         clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
         return clock("read EXR", self.read, p)
+
+    def plain(self, clock, samples):
+        """The frame as the file asks for it, with fewer samples."""
+        kept = [(o, k, getattr(o, k)) for o, k, _ in self.own]
+        for o, k, v in self.own:
+            setattr(o, k, v)
+        self.S.cycles.samples = samples
+        x = self.path_trace(clock, lens=self.lens)
+        for o, k, v in kept:
+            setattr(o, k, v)
+        return x
 
     def probe(self, clock, size):
         """The whole frame, small."""
@@ -543,11 +600,24 @@ def shot(a, clock, film, E, C, big, out, lamps):
     pick, left = clock("choose views", choose, E, film, a)
     print(f"framethrift V2: frames {F[0]} to {F[-1]}, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}, "
           f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
-    partial, gain, log, probes = a.partial and not lamps.groups, 2. ** S.view_settings.exposure, [], []
-    if partial:
-        work, log, probes = clock("plan", plan, E, C, clock, film, a, pick, big, gain)
-        print(f"framethrift V2: {len(work)} views for {len(F)} frames, the price of {price(work, big, a):.1f} whole ones", flush=True)
-    V = E.allot(len(work) if partial else min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
+    planned, gain, log, probes = not lamps.groups, 2. ** S.view_settings.exposure, [], []
+    if planned:
+        work, log, probes = clock("plan", *((plan, E, C, clock, film, a, pick, big, gain) if a.partial else (plan_whole, E, C, clock, film, a, pick, big, gain, lamps)))
+        # what V2 is going to cost, as samples per frame of a plain render that takes as long
+        same = price(work, big, a) * (a.samples or a.full_samples) / len(F)
+        print(f"framethrift V2: {len(work)} views for {len(F)} frames, the price of {price(work, big, a):.1f} whole ones or of {same:.0f} samples in every frame", flush=True)
+        if a.method == "cycles" or a.method == "auto" and same > a.turn:
+            n = max(1, round(same))
+            print(f"framethrift V2: plain Cycles is the better use of that time, {n} samples a frame", flush=True)
+            t_frames = []
+            for f in F:
+                t = time.perf_counter()
+                clock("frame_set", film.seek, f)
+                E.show(clock("plain", C.plain, clock, n))
+                out.q.put((f, clock("view transform and copy", lambda: E.shown().copy())))
+                t_frames.append(time.perf_counter() - t)
+            return dict(range=[F[0], F[-1]], method="cycles", same=round(same, 1), views=[], share={}, checks=log, probes=probes, unseen=left, doubt=[0], view_seconds=[], moving=len(film.table), lit=sorted(film.lit), rays=[(0, 0)] * len(F), t=t_frames, moments=[1])
+    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
     each, slot, share = [], {}, {}
 
     def light(f, g, box=None):
@@ -566,7 +636,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
             np.save(kept, rgb.astype(np.float16))
         return rgb
 
-    def view(f, boxes=None, guess=None):
+    def view(f, boxes=None):
         k = slot[f] = len(slot)
         clock("frame_set", film.seek, f)
         if boxes is None:
@@ -580,19 +650,12 @@ def shot(a, clock, film, E, C, big, out, lamps):
             clock("store view", E.record, V, k, film.cams[f], base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
         else:
             share[f] = round(sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / (big[0] * big[1]), 3)
-            clock("store view", E.patch, V, k, film.cams[f], guess, pieces)
+            clock("store view", E.patch, V, k, film.cams[f], pieces)
 
-    checks = log
-    if partial:
-        for m, boxes in work.items():                          # in the order of the plan: neighbours first
-            guess = None
-            if boxes is not None:
-                p_, q_ = next((p, q) for p, k, q, _ in log if k == m)
-                near = [slot[p_], slot[q_]]
-                if film.table:
-                    E.pose(film.poses[m][0])
-                guess = clock("guess", E.guess, V, film.cams[m], near + [slot[f] for f in sorted(slot, key=lambda f: abs(f - m)) if slot[f] not in near], (m - p_) / (q_ - p_))
-            view(m, boxes, guess)
+    checks = list(log) if a.partial else []
+    if planned and a.partial:
+        for m, boxes in work.items():
+            view(m, boxes)
     else:
         for f in pick:
             view(f)
@@ -622,18 +685,13 @@ def shot(a, clock, film, E, C, big, out, lamps):
         if film.table:
             clock("refit", E.pose, film.poses[f][0])
         clock("lamps", E.lamps, V, lamps.ratios(f), range(len(pick)))
-        after = next((i for i, q in enumerate(pick) if q >= f), len(pick) - 1)
-        before = after if pick[after] <= f else max(after - 1, 0)
-        near = [slot[pick[i]] for i in ([before] + ([after] if after != before else []))]
-        rest = [slot[q] for q in sorted(pick, key=lambda q: abs(q - f)) if slot[q] not in near]
-        blend = (f - pick[before]) / (pick[after] - pick[before]) if after != before and pick[before] <= f else 0.
-        rays.append(clock("frame", E.frame, V, film.cams[f], near + rest, blend, a.first, a.most, a.limit, shutter=film.open.get(f)))
+        rays.append(clock("frame", E.frame, V, film.cams[f], list(slot), f, a.first, a.most, a.limit, shutter=film.open.get(f)))
         doubt.append(round(E.doubt / (E.W * E.H), 6))
         moments.append(E.moments if film.open else 1)
         x = clock("view transform and copy", lambda: E.shown().copy())
         t_frames.append(time.perf_counter() - t)
         clock("wait for the encoder", out.q.put, (f, x))
-    return dict(range=[F[0], F[-1]], views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
+    return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 
 def main(argv=None, seek=None):
@@ -645,15 +703,17 @@ def main(argv=None, seek=None):
     p.add_argument("--samples", type=int, help="samples of the path traced views, default as in the file")
     p.add_argument("--scale", type=float, default=1.5, help="size of the views relative to the output; the samples are lowered to match")
     p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves; with --partial only what moves is rendered again")
-    p.add_argument("--partial", action=argparse.BooleanOptionalAction, default=True, help="views between the first ones render only what changed")
+    p.add_argument("--partial", action=argparse.BooleanOptionalAction, default=False, help="experiment, no gain so far: views between the first ones render only what changed")
     p.add_argument("--wrong", type=float, default=.02, help="partial views: distance from the check render above which a tile is rendered again; about .01 is noise")
+    p.add_argument("--method", choices=("auto", "v2", "cycles"), default="auto", help="auto: per shot, plain Cycles where V2 would have to path trace too much")
+    p.add_argument("--turn", type=float, default=14., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
     p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
     p.add_argument("--probe", type=int, default=6, help="partial views: how much smaller than a view the check render is")
     p.add_argument("--call", type=float, default=.08, help="partial views: fixed price of one more call of Cycles, in full views")
     p.add_argument("--whole", type=float, default=.7, help="partial views: price above which the whole view is rendered")
     p.add_argument("--differ", type=float, default=.002, help="disagreement of neighbouring views above which another is made between them")
-    p.add_argument("--gain", type=float, default=.03, help="a view has to add this share of the picture")
-    p.add_argument("--candidates", type=int, default=16)
+    p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
+    p.add_argument("--candidates", type=int, default=8)
     p.add_argument("--first", type=int, default=16); p.add_argument("--most", type=int, default=32)
     p.add_argument("--limit", type=float, default=.002, help="noise of a pixel above which it gets all lens rays")
     p.add_argument("--views", help="folder that keeps the path traced views, to try other settings without Cycles")
@@ -665,6 +725,7 @@ def main(argv=None, seek=None):
         os.makedirs(a.out, exist_ok=True)
     S = bpy.context.scene
     r = S.render
+    a.full_samples = S.cycles.samples
     if S.render.engine != "CYCLES" or S.camera.data.type != "PERSP":
         sys.exit("framethrift V2: needs Cycles and a perspective camera")
     W, H = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
@@ -693,7 +754,7 @@ def main(argv=None, seek=None):
     total = time.time() - T0
     px = W * H
     t, rays, moments = ([x for q in logs for x in q[k]] for k in ("t", "rays", "moments"))
-    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "views", "share", "checks", "probes", "unseen", "doubt", "view_seconds", "moving", "lit")} for q in logs],
+    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "method", "same", "views", "share", "checks", "probes", "unseen", "doubt", "view_seconds", "moving", "lit")} for q in logs],
                renders=sum(len(q["view_seconds"]) for q in logs), lamp_groups=len(lamps.groups), seconds={k: round(v, 3) for k, v in clock.items()},
                frame_ms=dict(median=round(1e3 * float(np.median(t)), 2), worst=round(1e3 * max(t), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
                per_frame_ms=round(1e3 * total / len(F), 1), hard=round(float(np.mean([q[0] for q in rays])) / px, 4), harder=round(float(np.mean([q[1] for q in rays])) / px, 4),
