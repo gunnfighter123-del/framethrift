@@ -34,9 +34,9 @@ for name, args in json.load(open(jobs)).items():
     p = subprocess.Popen([blender, *args], stdout=log, stderr=subprocess.STDOUT, cwd=work)
     why = ""
     while p.poll() is None:
-        time.sleep(1); q = card(); seen.append(q + list(ram())); hot = hot + 1 if q[0] >= 90 else 0
-        if hot > 15 or time.time() - t > 900:
-            why = "too hot" if hot > 15 else "too long"; p.kill(); p.wait()
+        time.sleep(1); q = card(); seen.append(q + list(ram())); hot = hot + 1 if q[0] >= 88 else 0
+        if hot > 10 or time.time() - t > 900:
+            why = "too hot" if hot > 10 else "too long"; p.kill(); p.wait()
     log.close(); s = list(zip(*seen)) or [[0]] * 6
     done[name] = dict(seconds=round(time.time() - t, 1), code=p.returncode, stopped=why, start_temp=start[0], max_temp=max(s[0]), vram_before=start[1], vram_max=max(s[1]), clock_median=sorted(s[3])[len(s[3]) // 2], ram_free_min=min(s[4]), page_free_min=min(s[5]))
     json.dump(done, open(out, "w"), indent=1); print(name, done[name], flush=True)
