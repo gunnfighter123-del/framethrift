@@ -129,7 +129,7 @@ class Cycles:
         self.S, self.tmp = S, tempfile.mkdtemp(prefix="ft2-")
         r = S.render
         r.use_persistent_data, r.use_motion_blur, r.use_border = True, False, False
-        self.view = r.image_settings.file_format
+        r.resolution_x, r.resolution_y, r.resolution_percentage = *size, 100
         S.camera.data.dof.use_dof = False
         # a view is filtered again when frames are made from it, and its edges must not bleed into the surfaces
         S.cycles.filter_width = min(S.cycles.filter_width, 1.)
@@ -219,12 +219,14 @@ def main():
     p.add_argument("--video"); p.add_argument("--nvenc", action="store_true")
     p.add_argument("--start", type=int); p.add_argument("--end", type=int)
     p.add_argument("--samples", type=int, help="samples of the path traced views, default as in the file")
+    p.add_argument("--scale", type=float, default=1., help="size of the views relative to the output; the samples are lowered to match")
     p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves")
     p.add_argument("--differ", type=float, default=.002, help="disagreement of neighbouring views above which another is made between them")
     p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
     p.add_argument("--candidates", type=int, default=16)
     p.add_argument("--first", type=int, default=8); p.add_argument("--most", type=int, default=32)
     p.add_argument("--limit", type=float, default=.004, help="noise of a pixel above which it gets all lens rays")
+    p.add_argument("--views", help="folder that keeps the path traced views, to try other settings without Cycles")
     p.add_argument("--report", default="report.json")
     p.add_argument("--cycles-device")
     a = p.parse_args(sys.argv[sys.argv.index("--") + 1:])
@@ -237,6 +239,8 @@ def main():
     W, H = r.resolution_x * r.resolution_percentage // 100, r.resolution_y * r.resolution_percentage // 100
     F = list(range(S.frame_start if a.start is None else a.start, (S.frame_end if a.end is None else a.end) + 1))
     clock = Clock()
+    R = ft.Renderer(S, None)                                   # makes the scene Python reads agree with the one Cycles renders
+    shutil.rmtree(R.tmp, ignore_errors=True)
     film = clock("read scene", Film, S, F)
     E = clock("start engine", engine.Engine, W, H, S.cycles.filter_width)
     clock("BVH", E.still, *film.still)
@@ -245,17 +249,25 @@ def main():
     pick, left = clock("choose views", choose, E, film, a)
     print(f"framethrift V2: {len(F)} frames, {film.tris} triangles, {len(film.ids)} objects, {len(film.table)} moving, lights or materials that change: {sorted(film.lit) or 'none'}; "
           f"path tracing {len(pick)} views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
-    C = Cycles(S, (W, H), a.samples)
+    big = round(W * a.scale), round(H * a.scale)
+    C = Cycles(S, big, round((a.samples or S.cycles.samples) / a.scale ** 2))      # sharper views for the same number of rays
     E.table_from(*clock("view transform", C.table))
     points = len(film.poses[F[0]][0]) * 3 if film.table else 0
-    V = E.allot(min(len(pick) * 3 + 2, len(F)), points)
+    V = E.allot(min(len(pick) * 3 + 2, len(F)), points, big)
     each, slot = [], {}
 
     def view(f):
         k = slot[f] = len(slot)
         clock("frame_set", S.frame_set, f)
         t = time.perf_counter()
-        rgb = C.path_trace(clock)
+        kept = a.views and os.path.join(a.views, f"{f:04d}.npy")
+        if kept and os.path.exists(kept):
+            rgb = np.load(kept)
+        else:
+            rgb = C.path_trace(clock)
+            if kept:
+                os.makedirs(a.views, exist_ok=True)
+                np.save(kept, rgb.astype(np.float16))
         each.append(round(time.perf_counter() - t, 3))
         if film.table:
             E.pose(film.poses[f][0])
