@@ -14,20 +14,23 @@ blender -b scene.blend -P framethrift.py -- --out frames/
 
 There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.0.0-rc2.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
-**This is release candidate 2 of 1.0.** It passes its tests; the last speed measurement on a GPU and a few large scenes are still running.
+**This is a release candidate of 1.0.** It passes its tests; a few large scenes are still being tried.
 
 ## Results
 
 ### On a GPU
 
-RTX 3060, OptiX, Windows, Blender 4.5.10, a camera walk of 25 frames at 1920x1080. One run each, by an earlier version of this code, with denoising on the CPU in both renders.
+RTX 3060, OptiX, Windows, Blender 4.5.10, 25 frames at 1920x1080. One run each. Both sides denoise on the GPU. Times include everything the tool does.
 
-| Samples | Full render | framethrift | Speed |
-|---|---|---|---|
-| 128 | 375 s | 241 s | **1.6x** |
-| 32 | 255 s | 178 s | **1.4x** |
+| Scene | Samples | Full render | framethrift | Speed | Path traced | PSNR vs full render | Two full renders |
+|---|---|---|---|---|---|---|---|
+| Camera walks through a still room | 128 | 201 s | 81 s | **2.5x** | 15% | 51.4 dB (worst 50.2) | 53.1 dB |
+| Twisting character, mirror, swinging lamp | 128 | 201 s | 111 s | **1.8x** | 24% | 44.9 dB (worst 42.2) | 55.1 dB |
+| Camera walks through a still room | 32 | 84 s | 52 s | **1.6x** | 16% | 51.2 dB (worst 50.0) | 51.6 dB |
 
-Blender denoised on the CPU here because no GPU was chosen in its preferences, and that took about half of every frame, reused or not. framethrift now moves denoising to the GPU. That speeds up a plain render too: 14.5 s per frame became 7.7 s. **So the table does not tell you the gain over a render that already denoises on the GPU. That measurement is running now.** Small, cheap frames gain little: 1.2x at 640x360 with 32 samples.
+The cheaper the frame, the smaller the gain, because finding the reusable pixels takes about half a second per frame at this size whatever the sample count.
+
+**Check your denoiser.** With no GPU chosen in *Edit > Preferences > System*, Blender denoises on the CPU even when `--cycles-device` puts the path tracing on the GPU. Here that made a plain render take 375 s instead of 201 s. framethrift moves denoising to the GPU by itself, for its own process only.
 
 ### On a CPU
 
@@ -58,6 +61,23 @@ We also use it on a short film of our own: vertical 720x1280, 12 samples, charac
 4. **Repair.** Rejected cells are usually scattered all over the picture, and one render call per spot would be slow. So framethrift puts a black sheet with holes in front of the lens. A camera ray that hits the sheet ends there and costs next to nothing; the holes are path traced at full quality. One render call, however scattered the holes are. The sheet is invisible to every other ray, and with depth of field it is placed where it is still sharp.
 5. **Knowing when to stop.** If more than half of a frame needs path tracing, or if checking and repairing would take longer than rendering, the frame is rendered in full and becomes a new key frame. If that keeps happening, the tool renders plain full frames for a while before it tries again.
 
+## Motion blur
+
+Motion blur works, without any option: switch it on in the scene. The key frames are then rendered sharp, and every output frame is exposed like film. For up to 64 moments while the shutter is open the real geometry says which surface each pixel sees, the key frames say what colour it has, and the moments are averaged. The audit and the repairs are Cycles renders with motion blur, so moving shadows and reflections are still caught.
+
+Same setup as the CPU table above, shutter 0.5. Speed is the tool's own estimate, from the three sharp full frames in the same run.
+
+| Scene | framethrift | Speed | Path traced | PSNR vs full render with motion blur | Two full renders |
+|---|---|---|---|---|---|
+| Running character, spinning blade, still camera | 118 s | **2.5x** | 18% | 53.5 dB (worst 51.5) | 47.8 dB |
+| Fast camera turn | 105 s | **2.9x** | 17% | 48.9 dB (worst 46.7) | 47.7 dB |
+| Camera walks through a still room | 94 s | **3.1x** | 15% | 50.9 dB (worst 47.4) | 47.6 dB |
+| Twisting character, mirror, swinging lamp | 165 s | **1.7x** | 30% | 48.5 dB (worst 41.4) | 50.3 dB |
+
+Quality is measured on every third frame, with the same noise seed for framethrift and the full render. Two cheaper ways, on the first two scenes: Blender's Vector Blur node on a sharp full render reached 48.0 and 46.1 dB (worst 44.8 and 43.1), and full renders with motion blur and so few samples that they take as long as framethrift reached 46.9 and 46.2 dB.
+
+Limits: needs the compiled library (without it, and with rolling shutter or simulation nodes, every frame is rendered in full). Not available together with a `seek` function. A streak left by something only a pixel or two wide and much brighter than white can come out up to a pixel too narrow. Not measured on a GPU yet.
+
 ## When it helps, and when it does not
 
 | Good fit | Poor fit |
@@ -66,7 +86,7 @@ We also use it on a short film of our own: vertical 720x1280, 12 samples, charac
 | Expensive frames (many samples, slow light paths) | Frames that already render in about a second |
 | Few moving characters | Large mirrors, glass or water filling the picture |
 
-Not supported, and refused with a message: EEVEE, motion blur, compositor nodes, the video sequencer, panoramic cameras, stereoscopy, burned-in metadata, and simulations that are not baked (frames are not rendered in order).
+Not supported, and refused with a message: EEVEE, compositor nodes, the video sequencer, panoramic cameras, stereoscopy, burned-in metadata, and simulations that are not baked (frames are not rendered in order).
 Only the final image is written, no render passes. Render regions are ignored.
 
 Hair, volumes and real displacement are not in the visibility buffer; only the self-check protects them. In our tests it caught them, at the price of more path tracing. Simulation nodes are played once from the start before rendering.

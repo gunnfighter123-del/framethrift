@@ -12,7 +12,7 @@ For every frame it
      failed, the frame is rendered in full and becomes a new key frame.
 Needs nothing but Blender (numpy is bundled).
 """
-import argparse, ctypes, json, math, os, platform, shutil, sys, tempfile, time
+import argparse, ctypes, importlib.util, json, math, os, platform, shutil, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
 import bpy
 import numpy as np
@@ -27,24 +27,33 @@ GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 
 # ---------------------------------------------------------------- small image helpers
 
-def load_native():
-    """The compiled loops from native/, or None: numpy and Cycles then do the same work, only slower."""
+def library(name):
+    """A compiled library from native/, or None."""
     if os.environ.get("FRAMETHRIFT_NATIVE") == "0":
         return None
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "native")
     system = {"win32": "windows", "darwin": "macos"}.get(sys.platform, "linux")
     cpu = "arm64" if platform.machine().lower() in ("arm64", "aarch64") else "x64"
     try:
-        lib = ctypes.CDLL(os.path.join(here, f"core-{system}-{cpu}" + {"windows": ".dll", "macos": ".dylib"}.get(system, ".so")))
+        return ctypes.CDLL(os.path.join(here, f"{name}-{system}-{cpu}" + {"windows": ".dll", "macos": ".dylib"}.get(system, ".so")))
+    except OSError:
+        return None
+
+
+def load_native():
+    """The compiled loops, or None: numpy and Cycles then do the same work, only slower."""
+    lib = library("core")
+    if lib:
         p, i, n = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
         lib.raster.argtypes = [p, n, p, i, i, p, p, p]
         lib.sample.argtypes = [p, i, i, i, p, p, n, p]
         lib.blur.argtypes = [p, i, i, i, i, p]
-        lib.pull.argtypes = [p] * 13 + [i, i, i, i, i, p, p]
+        try:
+            lib.pull.argtypes = [p] * 13 + [i, i, i, i, i, p, p]
+        except AttributeError:
+            return None
         lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = None
-        return lib
-    except (OSError, AttributeError):
-        return None
+    return lib
 
 
 NATIVE = load_native()
@@ -298,19 +307,26 @@ class Renderer:
         if f == self.now:
             return
         t, self.now = time.time(), f
-        self.hook(f) if self.hook else self.S.frame_set(f)
+        self.go(f)
         bpy.context.view_layer.update()
         v = self.S.view_settings
         VIEW[:] = 2. ** v.exposure, 1. if v.view_transform in ("Standard", "Raw") else 16.
         self.seeking += time.time() - t
 
+    def go(self, f):
+        self.hook(f) if self.hook else self.S.frame_set(f)
+
+    def lens(self):
+        """Camera to clip matrix and camera to world matrix (Cycles ignores the scale of a camera) of the current frame."""
+        dg = bpy.context.evaluated_depsgraph_get()
+        r, cam = self.S.render, self.S.camera.evaluated_get(dg)
+        p = cam.calc_matrix_camera(dg, x=self.W, y=self.H, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
+        return p, cam.matrix_world.normalized()
+
     def camera(self):
         """World to clip matrix of the current frame."""
-        cam = self.S.camera
-        dg = bpy.context.evaluated_depsgraph_get()
-        r = self.S.render
-        p = cam.evaluated_get(dg).calc_matrix_camera(dg, x=self.W, y=self.H, scale_x=r.pixel_aspect_x, scale_y=r.pixel_aspect_y)
-        return np.array(p @ cam.evaluated_get(dg).matrix_world.normalized().inverted())     # Cycles ignores the scale of a camera
+        p, c = self.lens()
+        return np.array(p @ c.inverted())
 
     def _run(self, scene, colorspace=None, depth="16"):
         path = os.path.join(self.tmp, "r.exr")
@@ -376,6 +392,13 @@ class Renderer:
         lens = cd.lens * 1e-3 / (2 * dof.aperture_fstop)
         return max(near, 1 / (1 / focus + BLUR / (max(lens, 1e-9) * cd.lens / min(cd.sensor_width, cd.sensor_height) * fov)))
 
+    def place(self, co):
+        """World coordinates of the mask to coordinates in its object."""
+        return co
+
+    def hang(self, ob):
+        """Attach the mask to something."""
+
     def masked(self, cells):
         """Path trace only the given cells: everything else is covered by a black sheet right in front of the lens,
         which ends a camera ray at its first hit. The sheet is invisible to all other rays. One render call, however
@@ -386,9 +409,10 @@ class Renderer:
         y, x = np.nonzero(~cells)
         x, y = (np.stack(q, 1).ravel() * CELL for q in ((x, x + 1, x + 1, x), (y, y, y + 1, y + 1)))
         co = np.stack([x / self.W * 2 - 1, 1 - y / self.H * 2, np.full(len(x), z[2] / z[3]), np.ones(len(x))], 1) @ np.linalg.inv(M).T
-        me = sheet(co[:, :3] / co[:, 3:], 4)
+        me = sheet(self.place(co[:, :3] / co[:, 3:]), 4)
         me.materials.append(self.black)
         ob = bpy.data.objects.new("ftm", me)
+        self.hang(ob)
         for k in ("diffuse", "glossy", "transmission", "volume_scatter", "shadow"):
             setattr(ob, "visible_" + k, False)
         self.S.collection.objects.link(ob)
@@ -690,12 +714,14 @@ def simulates(S):
 
 
 class Job:
+    motion_blur, renderer = False, Renderer
+
     def __init__(self, args, seek=None):
         S = bpy.context.scene
         if S.render.engine != "CYCLES":
             sys.exit("framethrift: only Cycles is supported (EEVEE frames are usually too cheap to be worth it)")
-        if S.render.use_motion_blur:
-            sys.exit("framethrift: motion blur is not supported. Turn it off, or add it afterwards.")
+        if S.render.use_motion_blur and not self.motion_blur:
+            sys.exit("framethrift: motion blur needs motionblur.py next to framethrift.py, and an animation without a seek function")
         if S.render.use_border:
             print("framethrift: the render region is ignored, whole frames are rendered")
         if S.render.use_compositing and compositor(S):
@@ -713,7 +739,7 @@ class Job:
             sys.exit("framethrift: the scene has no camera")
         if S.camera.type != "CAMERA" or S.camera.data.type not in ("PERSP", "ORTHO"):
             sys.exit("framethrift: only perspective and orthographic cameras are supported")
-        self.a, self.R = args, Renderer(S, args, seek)
+        self.a, self.R = args, self.renderer(S, args, seek)
         self.start = args.start if args.start is not None else S.frame_start
         self.end = args.end if args.end is not None else S.frame_end
         self.log, self.shaded = [], 0.
@@ -724,7 +750,7 @@ class Job:
     def check_settings(self):
         """--resume must not mix frames made with different settings."""
         S, a = self.R.S, self.a
-        now = dict(version=VERSION, file=os.path.basename(bpy.data.filepath), size=[self.R.W, self.R.H], samples=S.cycles.samples, seed=S.cycles.seed,
+        now = dict(version=VERSION, motion_blur=S.render.use_motion_blur and [S.render.motion_blur_shutter, S.render.motion_blur_position], file=os.path.basename(bpy.data.filepath), size=[self.R.W, self.R.H], samples=S.cycles.samples, seed=S.cycles.seed,
                    start=self.start, stride=a.stride, threshold=a.threshold, audit=a.audit, split=a.split)
         path = os.path.join(a.out, "settings.json")
         if a.resume and os.path.exists(path):
@@ -791,13 +817,16 @@ class Job:
         self.timed("repair", self.R.masked, np.zeros((math.ceil(self.R.H / CELL), math.ceil(self.R.W / CELL)), bool))
         self.overhead = min(.9, (time.time() - t) / self.t_full)
 
+    def combine(self, F, A, B):
+        return combine(F, A, B, self.a.threshold)
+
     def attempt(self, F, A, B):
         """Reuse what can be reused. Returns the bad cells and the share of the frame to path trace."""
         a, R = self.a, self.R
         if a.audit:
             self.doubt(A)
             self.doubt(B)
-        img, hole, moved = self.timed("visibility", combine, F, A, B, a.threshold)
+        img, hole, moved = self.timed("visibility", self.combine, F, A, B)
         F.img = img[..., :4]
         bad = cells(hole, .04) | cells(moved, .08)
         if a.audit:
@@ -878,13 +907,7 @@ class Job:
         checking = time.time() - t - self.R.seeking      # a full render has to set the scene up as well
         return F, bad, share, checking + (share + self.overhead * (share > 0)) * self.t_full < self.t_full
 
-    def run(self):
-        t0 = time.time()
-        if self.R.hook is None and simulates(self.R.S):
-            # Blender remembers the frames it has played, after that they can be visited in any order
-            print("framethrift: playing the simulation nodes once from the start", flush=True)
-            for f in range(min(self.R.S.frame_start, self.start), self.end + 1):
-                self.R.S.frame_set(f)
+    def loop(self):
         A = None
         a = self.start
         while True:
@@ -902,6 +925,15 @@ class Job:
             a = b
             if a >= self.end:
                 break
+
+    def run(self):
+        t0 = time.time()
+        if self.R.hook is None and simulates(self.R.S):
+            # Blender remembers the frames it has played, after that they can be visited in any order
+            print("framethrift: playing the simulation nodes once from the start", flush=True)
+            for f in range(min(self.R.S.frame_start, self.start), self.end + 1 + self.motion_blur):
+                self.R.S.frame_set(f)
+        self.loop()
         n = self.end - self.start + 1
         sp = self.R.spent
         sp["total"] = time.time() - t0
@@ -938,7 +970,15 @@ def main(argv=None, seek=None):
     if a.stride < 1 or a.audit < 0:
         p.error("--stride must be at least 1 and --audit at least 0")
     a.out = os.path.abspath(a.out)
-    Job(a, seek).run()
+    job = Job
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "motionblur.py")
+    if bpy.context.scene.render.use_motion_blur and not seek and os.path.exists(path):
+        spec = importlib.util.spec_from_file_location("framethrift_motionblur", path)
+        blur = importlib.util.module_from_spec(spec)
+        blur.ft = types.SimpleNamespace(**globals())
+        spec.loader.exec_module(blur)
+        job = blur.BlurJob
+    job(a, seek).run()
 
 
 if __name__ == "__main__":
