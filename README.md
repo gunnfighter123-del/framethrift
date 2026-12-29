@@ -119,10 +119,10 @@ framethrift.main(["--out", "frames", "--start", "1", "--end", "48"], seek=lambda
 ## Tests
 
 ```
-python -m unittest discover tests        # needs pip install bpy; about two minutes
+python -m unittest discover tests        # needs pip install bpy; about six minutes
 ```
 
-`tests/test_core.py` checks the arithmetic, including that the C code and the numpy code agree. `tests/test_render.py` renders 34 small scenes both ways and compares every frame: shadows, a one-frame flash, glass, fog, depth of field, orthographic and shifted cameras, cuts, instances, simulations, resuming.
+`tests/test_core.py` checks the arithmetic, including that the C code and the numpy code agree. `tests/test_render.py` renders 34 small scenes both ways and compares every frame: shadows, a one-frame flash, glass, fog, depth of field, orthographic and shifted cameras, cuts, instances, simulations, resuming. `tests/test_render_motion.py` does the same with motion blur.
 
 ## The compiled part
 

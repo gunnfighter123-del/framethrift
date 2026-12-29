@@ -1,0 +1,19 @@
+# Changelog
+
+## 1.0.0
+
+- Motion blur is supported. Moving edges are exposed from the real geometry, not blurred afterwards.
+- A Blender add-on: start, stop and continue from the Render properties.
+- The reuse arithmetic is written in C, with ready builds for Linux, Windows and macOS. Without them numpy does the same work, only slower.
+- Repairs are path traced through a mask in front of the lens, so small scattered areas no longer cost as much as large rectangles.
+- The self-check measures how noisy a scene is and does not take that noise for an error.
+- When reuse does not pay off on your machine, the tool goes back to full renders. It decides by measured time.
+- Denoising runs on the GPU when the path tracing does. The first version could be slower than a plain render on a GPU (0.66x in one test at 640x360); at 1920x1080 this one was 1.6x to 2.5x as fast.
+- Fixed: exposure settings, orthographic and scaled cameras, simulation nodes, objects hidden in the viewport, compositor detection in Blender 5.
+- 34 small test scenes, rendered both ways and compared frame by frame, then once more with motion blur together with 3 fast ones. 23 unit tests.
+
+Known limits: small, faint changes that appear only between two key frames can be missed at the default threshold. The add-on has been tried on Linux only. Motion blur has not been tried on a GPU. The macOS builds have not been run on a Mac.
+
+## Before 1.0
+
+- First version, then backing off when reuse keeps failing, `--resume` and the speedup estimate.
