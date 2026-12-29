@@ -25,8 +25,8 @@ class Clock(dict):
 class Film:
     """Everything Blender knows about the shot, read in one pass over the frames."""
 
-    def __init__(self, S, frames):
-        self.S, self.frames, self.changed, self.lit = S, frames, set(), set()
+    def __init__(self, S, frames, hook=None):
+        self.S, self.frames, self.hook, self.changed, self.lit = S, frames, hook, set(), set()
         self.ids, self.lamps = {}, {o.name_full: o.data.name_full for o in S.objects if o.type == "LIGHT"}
         dg = bpy.context.evaluated_depsgraph_get()
 
@@ -37,44 +37,68 @@ class Film:
                     self.changed.add(i.original.name_full)
                 elif isinstance(i, bpy.types.Light) or isinstance(i, bpy.types.Object) and i.type == "LIGHT" or isinstance(i, (bpy.types.Material, bpy.types.World)):
                     self.lit.add(i.original.name_full)
-        S.frame_set(frames[0])
+        self.seek(frames[0])
         first = ft.Geometry()
-        bpy.app.handlers.frame_change_post.append(note)
+        heard = bpy.app.handlers.depsgraph_update_post if hook else bpy.app.handlers.frame_change_post
+        heard.append(note)
+        gain = S.view_settings.exposure
         self.cams, self.open, r = {}, {}, S.render             # open: cameras and moving triangles through the shutter
         half = r.motion_blur_shutter / 2 if r.use_motion_blur else 0
         mid = dict(CENTER=0, START=half, END=-half)[r.motion_blur_position]
         for f in frames:                                       # what moves has to be known before anything is stored
-            S.frame_set(f)
+            self.seek(f)
             self.cams[f] = self.camera()
+            if abs(S.view_settings.exposure - gain) > 1e-6:
+                sys.exit("framethrift V2: the exposure changes during the shot; not supported yet")
             if half:
                 cams = []
                 for t in (f + mid - half, f + mid, f + mid + half):
-                    S.frame_set(int(t // 1), subframe=t % 1)
+                    self.seek(t)
                     cams.append(self.camera())
                 self.open[f] = cams, None
-        bpy.app.handlers.frame_change_post.remove(note)
-        S.frame_set(frames[-1])
+        heard.remove(note)
+        self.seek(frames[-1])
         for ob in bpy.data.objects:                            # instances and children follow what changed
             if ob.parent and ob.parent.name_full in self.changed or ob.instance_collection and any(q.name_full in self.changed for q in ob.instance_collection.all_objects):
                 self.changed.add(ob.name_full)
         moves = lambda key: key[0] in self.changed or key[1] in self.changed
         self.table = {k: v for k, v in first.table.items() if moves(k)}
         still = {k: v for k, v in first.table.items() if not moves(k)}
-        self.still = self.gather(first, still)
         self.poses = {}
         if self.table:
             for f in frames:
                 self.poses[f] = self.posed(f)
                 if half:
                     self.open[f] = self.open[f][0], [self.posed(t)[0] if t != f else self.poses[f][0] for t in (f + mid - half, f + mid, f + mid + half)]
+            if not half:                                       # a script sets everything again, moved or not
+                keys, at, one = list(self.table), 0, self.poses[frames[0]][0]
+                stays = np.ones(len(one), bool)
+                for q, _ in self.poses.values():
+                    stays &= (q == one).all((1, 2))
+                for k in keys:
+                    n = self.table[k][1]
+                    if stays[at:at + n].all():
+                        still[k] = self.table.pop(k)
+                    else:
+                        stays[at:at + n] = False
+                    at += n
+                self.poses = {f: (q[~stays], ids[~stays]) for f, (q, ids) in self.poses.items()} if self.table else {}
+        self.still = self.gather(first, still)
         self.tris = len(first.tri)
+
+    def seek(self, t):
+        if self.hook:
+            self.hook(t)
+            bpy.context.view_layer.update()
+        else:
+            self.S.frame_set(int(t // 1), subframe=t % 1)
 
     def lamp_data(self, names):
         """The light of a lamp has a name of its own, and animated lamps report it."""
         return {self.lamps[n] for n in names if n in self.lamps}
 
     def posed(self, t):
-        self.S.frame_set(int(t // 1), subframe=t % 1)
+        self.seek(t)
         g = ft.Geometry()
         if any(g.table.get(k, (0, 0))[1] != n for k, (_, n) in self.table.items()):
             sys.exit("framethrift V2: an object appears, disappears or changes its number of faces; not supported yet")
@@ -177,6 +201,7 @@ class Cycles:
         s = self.S.render.image_settings
         s.file_format, s.color_mode, s.color_depth, s.exr_codec = "OPEN_EXR", "RGBA", "16", "NONE"
         self.S.render.filepath = p
+        self.S.camera.data.dof.use_dof = False
         clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
         return clock("read EXR", self.read, p)
 
@@ -293,7 +318,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
 
     def view(f):
         k = slot[f] = len(slot)
-        clock("frame_set", S.frame_set, f)
+        clock("frame_set", film.seek, f)
         base = light(f, -1)
         if film.table:
             E.pose(film.poses[f][0])
@@ -339,7 +364,8 @@ def shot(a, clock, film, E, C, big, out, lamps):
     return dict(range=[F[0], F[-1]], views=pick, checks=checks, unseen=left, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 
-def main():
+def main(argv=None, seek=None):
+    """seek(frame): sets the scene up for a frame, for animation driven by a script instead of keyframes"""
     p = argparse.ArgumentParser(prog="framethrift V2")
     p.add_argument("--out", help="folder for raw frames (.npy, 8 bit), for measuring")
     p.add_argument("--video"); p.add_argument("--nvenc", action="store_true")
@@ -356,7 +382,7 @@ def main():
     p.add_argument("--plan", help="what yonlendir.py says about the scene (JSON): lamps that only change power, cuts, changing materials")
     p.add_argument("--report", default="report.json")
     p.add_argument("--cycles-device")
-    a = p.parse_args(sys.argv[sys.argv.index("--") + 1:])
+    a = p.parse_args(sys.argv[sys.argv.index("--") + 1:] if argv is None else argv)
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     S = bpy.context.scene
@@ -376,7 +402,7 @@ def main():
             print("framethrift V2: these need a layer of their own, V2 does not draw them right:", plan["katman"], flush=True)
     E = clock("start engine", engine.Engine, W, H, S.cycles.filter_width)
     blur = r.use_motion_blur
-    films = [clock("read scene", Film, S, q) for q in parts(F, plan)]
+    films = [clock("read scene", Film, S, q, seek) for q in parts(F, plan)]
     r.use_motion_blur = blur
     big = round(W * a.scale), round(H * a.scale)
     C = Cycles(S, big, round((a.samples or S.cycles.samples) / a.scale ** 2))      # sharper views for the same number of rays
@@ -401,4 +427,5 @@ def main():
     print("framethrift V2:", json.dumps(rep), flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()
