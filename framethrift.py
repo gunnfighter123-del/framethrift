@@ -204,6 +204,32 @@ def raster(tri, M, W, H):
     return i, u, v
 
 
+def denoise_on_gpu(S):
+    """The same denoiser, but on the CPU it can take longer than all the light transport of a 1080p frame.
+    Cycles denoises on the device from the preferences, not on the one from --cycles-device, so that has to be set
+    as well. Only for this process: a Blender without a window does not save its preferences."""
+    c = S.cycles
+    if c.device != "GPU" or not c.use_denoising or c.denoiser != "OPENIMAGEDENOISE" or not hasattr(c, "denoising_use_gpu"):
+        return
+    c.denoising_use_gpu = True
+    if not bpy.app.background:
+        return
+    kind = next((b for a, b in zip(sys.argv, sys.argv[1:]) if a == "--cycles-device"), "").split("+")[0]
+    try:
+        p = bpy.context.preferences.addons["cycles"].preferences
+        if kind and p.compute_device_type != kind:
+            p.compute_device_type = kind
+        kind = p.compute_device_type
+        p.refresh_devices()
+        mine = [d for d in p.devices if d.type == kind]
+        if mine and not any(d.use for d in mine):
+            for d in mine:
+                d.use = True
+        print("framethrift: denoising on", ", ".join(d.name for d in mine if d.use) or "the CPU, no GPU is set in the preferences", flush=True)
+    except (KeyError, TypeError, AttributeError) as e:
+        print("framethrift: could not move denoising to the GPU:", e, flush=True)
+
+
 class Renderer:
     def __init__(self, scene, args, seek=None):
         """seek(frame): sets the scene up for a frame, for animation driven by a script instead of keyframes"""
@@ -216,11 +242,7 @@ class Renderer:
         r.use_file_extension = True
         r.use_border = r.use_crop_to_border = False
         self.view = r.image_settings.file_format, r.image_settings.color_depth
-        c = scene.cycles
-        if c.device == "GPU" and c.use_denoising and c.denoiser == "OPENIMAGEDENOISE" and not getattr(c, "denoising_use_gpu", True):
-            # the same denoiser, but on the CPU it can take longer than all the light transport of a 1080p frame
-            print("framethrift: denoising on the GPU instead of the CPU", flush=True)
-            c.denoising_use_gpu = True
+        denoise_on_gpu(scene)
         self.W = r.resolution_x * r.resolution_percentage // 100
         self.H = r.resolution_y * r.resolution_percentage // 100
         r.resolution_x, r.resolution_y, r.resolution_percentage = self.W, self.H, 100

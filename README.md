@@ -16,7 +16,25 @@ There is nothing to install besides Blender. If you prefer buttons, use the [add
 
 ## Results
 
-@@RESULTS@@
+@@GPU@@
+
+### On a CPU
+
+25 frames, 640x360, 64 samples with denoising, 4 CPU cores, Blender 5.2.6. One run each. Times include everything the tool does.
+
+| Scene | Full render | framethrift | Speed | Path traced | PSNR vs full render | Two full renders | Optical flow |
+|---|---|---|---|---|---|---|---|
+| Camera walks through a still room | 296 s | 89 s | **3.4x** | 19% | 48.5 dB (worst 46.3) | 47.8 dB | 39.0 dB (worst 36.1) |
+| Twisting character, mirror, swinging lamp | 267 s | 126 s | **2.1x** | 32% | 44.7 dB (worst 41.4) | 51.0 dB | 42.9 dB (worst 39.5) |
+| Worst case: nine spinning objects, glass, lightning | 352 s | 310 s | **1.1x** | 79% | 48.1 dB (worst 46.8) | 39.1 dB | 29.8 dB (worst 17.0) |
+
+- *Two full renders* compares two complete renders that differ only in their noise seed. A score near it cannot be told apart from ordinary render noise. The second scene stays below it: the light keeps moving there, and reused areas lag a little in brightness. Lower `--threshold` if that matters to you.
+- *Optical flow* is the usual shortcut (frames guessed from the images alone, here OpenCV DIS), given as many key frames as framethrift's path tracing budget would buy. RIFE was not tested.
+- Quality is measured only on frames that are not key frames.
+
+We also use it on a short film of our own: vertical 720x1280, 12 samples, characters, depth of field, three shots of 13 frames on the same CPU. Those took 1.6x, 1.9x and 2.9x less time. Another shot, a hard cut followed by a running figure, gained nothing (1.0x, measured at 360x640 with a slightly older version).
+
+**Would fewer samples not do the same?** We checked that on two of those shots, at 360x640. Judged against a 160-sample render, framethrift frames were as close as the full 12-sample render (within 0.3 dB). Full renders cut to about half the samples, which costs roughly the same time as framethrift, were 2 dB worse and flickered more.
 
 ## How it works
 
