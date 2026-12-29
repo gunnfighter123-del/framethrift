@@ -112,7 +112,7 @@ class Film:
                     self.lit.add(i.original.name_full)
         self.seek(frames[0])
         self.first = first = ft.Geometry()
-        self.corners, self.follow, self.known = {}, set(), -1
+        self.corners, self.follow, self.known, self.extra = {}, set(), -1, set()
         heard = bpy.app.handlers.depsgraph_update_post if hook else bpy.app.handlers.frame_change_post
         heard.append(note)
         self.expo = {}
@@ -134,6 +134,15 @@ class Film:
                     shut[f].append((self.camera(), self.away()))
         heard.remove(note)
         self.lit = {n for n in self.lit if len(state.get(n, {})) < 2 or len(set(state[n].values())) > 1}
+        self.levels = []                                       # frames x numbers, of everything but where a lamp is
+        flat = lambda v: [y for x in v for y in flat(x)] if isinstance(v, tuple) else [float(v)] if isinstance(v, (int, float)) else []
+        for n in self.lit:
+            v = [flat(state.get(n, {}).get(f, ())[4 if n in S.objects else 0:]) for f in frames]
+            if len({len(x) for x in v}) == 1 and v[0]:
+                x = np.array(v)
+                x = x[:, np.ptp(x, axis=0) > 1e-9]
+                if x.shape[1]:
+                    self.levels.append(x / np.abs(x).max(0))
         moves = set().union(*there.values(), *(q[1] for v in shut.values() for q in v))
         self.table = {k: v for k, v in first.table.items() if k in moves}
         base = {k: first.tri[s:s + n] for k, (s, n) in self.table.items()}
@@ -158,6 +167,19 @@ class Film:
                     out += [num(i.default_value) for n in d.node_tree.nodes for q in (n.inputs, n.outputs) for i in q if isinstance(getattr(i, "default_value", None), (int, float, bool)) or hasattr(getattr(i, "default_value", None), "__len__")]
         return tuple(out)
 
+    def flashes(self, p, q, limit=.1):
+        """Frames between views p and q where the setting of a lamp, material or world is furthest from the straight line between them:
+        mixing the two views in time would miss a flash there. The frame, or None."""
+        F, worst = self.frames, (limit, None)
+        i, j = F.index(p), F.index(q)
+        if j - i < 2:
+            return None
+        w = np.arange(1, j - i)[:, None] / (j - i)
+        for x in self.levels:
+            off = np.abs(x[i + 1:j] - x[i] * (1 - w) - x[j] * w).max(1)
+            worst = max(worst, (float(off.max()), F[i + 1 + int(off.argmax())]), key=lambda v: v[0])
+        return worst[1]
+
     def seek(self, t):
         if self.hook:
             self.hook(t)
@@ -174,53 +196,54 @@ class Film:
                         or ob.instance_collection and any(q.name_full in self.follow for q in ob.instance_collection.all_objects))}
                 self.follow |= more
                 grew = bool(more)
-        out, count = {}, 0
+        out, here, first = {}, set(), self.first
         for inst in bpy.context.evaluated_depsgraph_get().object_instances:
             ob = inst.object
             if ob.type not in ft.GEOMETRY or not ob.visible_camera or ob.hide_render:
                 continue
             up = inst.parent.name_full if inst.is_instance and inst.parent else ""
             key = (ob.name_full, up, tuple(inst.persistent_id) if inst.is_instance else ())
-            if key not in self.first.table:
-                if ob.type == "MESH" and not len(ob.data.polygons):
-                    continue
-                me = ob.to_mesh()
-                empty = me is None or not len(me.polygons)
-                ob.to_mesh_clear()
-                if empty:
-                    continue
-                self.stop()
-            count += 1
-            if key[0] not in self.follow and up not in self.follow:
+            if key in first.table and key not in self.extra and key[0] not in self.follow and up not in self.follow:
+                here.add(key)
                 continue
-            s, n = self.first.table[key]
             me = ob.data if ob.type == "MESH" else ob.to_mesh()
-            if me is None:
-                self.stop()
+            if me is None or not len(me.polygons):
+                if ob.type != "MESH":
+                    ob.to_mesh_clear()
+                continue
             co = np.empty(len(me.vertices) * 3, np.float32)
             me.vertices.foreach_get("co", co)
-            ix = self.corners.get(key)
-            if ix is None or ix[1:] != (len(me.vertices), len(me.polygons)):
-                if ix:
-                    self.stop()
+            shape = key, len(me.vertices), len(me.polygons)
+            ix = self.corners.get(shape)
+            if ix is None:
                 me.calc_loop_triangles()
                 q = np.empty(len(me.loop_triangles) * 3, np.int32)
                 me.loop_triangles.foreach_get("vertices", q)
-                ix = self.corners[key] = q, len(me.vertices), len(me.polygons)
+                ix = self.corners[shape] = q
             if ob.type != "MESH":
                 ob.to_mesh_clear()
-            if len(ix[0]) != n * 3:
-                self.stop()
+            n = len(ix) // 3
             m = np.array(inst.matrix_world, np.float32)
-            tri = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)[ix[0]].reshape(-1, 3, 3)
-            if np.abs(tri - self.first.tri[s:s + n]).max() > 1e-6:
+            tri = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)[ix].reshape(-1, 3, 3)
+            if key in first.table and first.table[key][1] != n:     # another number of faces: an object of its own
+                key += (n,)
+            if key not in first.table:                              # not there in the first frame
+                first.table[key] = len(first.tri), n
+                first.tri = np.concatenate([first.tri, self.gone(tri)])
+                self.extra.add(key)
+            here.add(key)
+            s, n = first.table[key]
+            if np.abs(tri - first.tri[s:s + n]).max() > 1e-6:
                 out[key] = tri
-        if count != len(self.first.table):
-            self.stop()
+        for key in first.table.keys() - here - self.extra:
+            s, n = first.table[key]
+            out[key] = self.gone(first.tri[s:s + n])
         return out
 
-    def stop(self):
-        sys.exit("framethrift V2: an object appears, disappears or changes its number of faces; not supported yet")
+    @staticmethod
+    def gone(tri):
+        """Triangles of an object that is not in the picture: all shrunk to one point, which no ray hits."""
+        return np.broadcast_to(tri.mean((0, 1)), tri.shape).astype(np.float32)
 
     def lamp_data(self, names):
         """The light of a lamp has a name of its own, and animated lamps report it."""
@@ -399,9 +422,34 @@ def plan_whole(E, C, clock, film, a, pick, big, gain, lamps):
         if film.table:
             E.pose(film.poses[f][0])
         E.record(V, slot.setdefault(f, len(slot)), film.cams[f], x)
+        return x
 
     for f in pick:
         keep(f)
+    # flashes: render the frame small and see whether the views would have got it right
+    grid, forced = (-(-(E.W // 4) // 8), -(-(E.H // 4) // 8)), []
+    cell = lambda x: np.sqrt(np.clip(x[..., :3] * gain, 0, 1))
+    todo, tries = list(zip(pick, pick[1:])), 0
+    while todo and len(slot) < n and tries < 16:
+        p, q = todo.pop(0)
+        m = film.flashes(p, q)
+        if m is None:
+            continue
+        tries += 1
+        if film.table:
+            E.pose(film.poses[m][0])
+        guess = E.guess(V, film.cams[m], list(slot), m).numpy()
+        x = keep(m)
+        known = np.where(guess[..., 3:] > 0, guess[..., :3], x[..., :3])
+        off = float(np.abs(cell(tile_mean(known, grid)) - cell(tile_mean(x[..., :3], grid))).max(-1).mean())
+        log.append((p, m, q, dict(flash=round(off, 4))))
+        print(f"framethrift V2: plan {log[-1]}", flush=True)
+        if off > a.flash:
+            forced.append(m)
+            todo += [(p, m), (m, q)]
+        else:
+            del slot[m]                                        # the last one written: its place is free again
+    pick = sorted(slot)
     todo = list(zip(pick, pick[1:]))
     while todo and len(slot) < n:
         found = []
@@ -431,7 +479,7 @@ def plan_whole(E, C, clock, film, a, pick, big, gain, lamps):
         E.shown().copy()
         lens.append(time.perf_counter() - t)
     a.lens = float(np.mean(lens[1:]))                          # the first one may compile or upload
-    return {f: None for f in sorted(slot)}, log, seconds
+    return {f: None for f in sorted(slot)}, log, seconds, forced
 
 
 def samples_for(work, big, a, C, clock, F, film):
@@ -627,7 +675,8 @@ def shot(a, clock, film, E, C, big, out, lamps):
           f"lamp groups {len(lamps.groups)}; starting with views {pick}, {100 * left:.2f}% of the picture seen by none", flush=True)
     planned, gain, log, probes = not lamps.groups, 2. ** max(film.expo.values()), [], []
     if planned:
-        work, log, probes = clock("plan", *((plan, E, C, clock, film, a, pick, big, gain) if a.partial else (plan_whole, E, C, clock, film, a, pick, big, gain, lamps)))
+        work, log, probes, *forced = clock("plan", *((plan, E, C, clock, film, a, pick, big, gain) if a.partial else (plan_whole, E, C, clock, film, a, pick, big, gain, lamps)))
+        pick = sorted(set(pick).union(*forced))
         # what V2 is going to cost, as samples per frame of a plain render that takes as long
         same = price(work, big, a) * (a.samples or a.full_samples) / len(F) if a.partial else samples_for(work, big, a, C, clock, F, film)
         print(f"framethrift V2: {len(work)} views for {len(F)} frames, the price of {price(work, big, a):.1f} whole ones or of {same:.0f} samples in every frame", flush=True)
@@ -642,7 +691,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
                 out.q.put((f, clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())))
                 t_frames.append(time.perf_counter() - t)
             return dict(range=[F[0], F[-1]], method="cycles", same=round(same, 1), views=[], share={}, checks=log, probes=probes, unseen=left, doubt=[0], view_seconds=[], moving=len(film.table), lit=sorted(film.lit), rays=[(0, 0)] * len(F), t=t_frames, moments=[1])
-    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 2, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
+    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
     each, slot, share = [], {}, {}
 
     def light(f, g, box=None):
@@ -709,13 +758,23 @@ def shot(a, clock, film, E, C, big, out, lamps):
         t = time.perf_counter()
         if film.table:
             clock("refit", E.pose, film.poses[f][0])
-        clock("lamps", E.lamps, V, lamps.ratios(f), range(len(pick)))
-        rays.append(clock("frame", E.frame, V, film.cams[f], list(slot), f, a.first, a.most, a.limit, shutter=film.open.get(f)))
+        draw = lambda: (clock("lamps", E.lamps, V, lamps.ratios(f), range(len(slot))), clock("frame", E.frame, V, film.cams[f], list(slot), f, a.first, a.most, a.limit, shutter=film.open.get(f)))[1]
+        rays.append(draw())
+        if E.doubt > a.hole * E.W * E.H and f not in slot:     # no view saw this: never leave a hole
+            print(f"framethrift V2: {100 * E.doubt / (E.W * E.H):.1f}% of frame {f} seen by no view, one more view", flush=True)
+            if len(slot) < V.obj.shape[0]:
+                view(f)
+                rays[-1] = draw()
+            else:
+                clock("frame_set", film.seek, f)
+                E.show(clock("plain", C.plain, clock, a.full_samples))
+                E.doubt = 0
         doubt.append(round(E.doubt / (E.W * E.H), 6))
         moments.append(E.moments if film.open else 1)
         x = clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())
         t_frames.append(time.perf_counter() - t)
         clock("wait for the encoder", out.q.put, (f, x))
+    pick = sorted(slot)
     return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 
@@ -733,6 +792,8 @@ def main(argv=None, seek=None):
     p.add_argument("--method", choices=("auto", "v2", "cycles"), default="auto", help="auto: per shot, plain Cycles where V2 would have to path trace too much")
     p.add_argument("--turn", type=float, default=15., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
     p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
+    p.add_argument("--flash", type=float, default=.01, help="a frame whose light jumps gets a view when the picture would be this wrong without")
+    p.add_argument("--hole", type=float, default=.003, help="share of a frame seen by no view that makes that frame a view")
     p.add_argument("--probe", type=int, default=6, help="partial views: how much smaller than a view the check render is")
     p.add_argument("--call", type=float, default=.08, help="partial views: fixed price of one more call of Cycles, in full views")
     p.add_argument("--whole", type=float, default=.7, help="partial views: price above which the whole view is rendered")
