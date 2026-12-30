@@ -13,6 +13,7 @@ import numpy as np
 import framethrift as ft
 import engine
 import exr
+import share
 
 
 def fingerprint(S, film, f, g, box):
@@ -850,7 +851,7 @@ def price(work, big, a):
 
 class Cycles:
     def __init__(self, S, size, samples):
-        self.S, self.tmp, self.kept = S, tempfile.mkdtemp(prefix="ft2-"), []
+        self.S, self.tmp, self.kept, self.raw = S, tempfile.mkdtemp(prefix="ft2-"), [], None
         r = S.render
         self.own = [(o, k, getattr(o, k)) for o, k in ((r, "use_motion_blur"), (r, "resolution_x"), (r, "resolution_y"), (r, "resolution_percentage"), (S.camera.data.dof, "use_dof"), (S.cycles, "filter_width"), (S.cycles, "samples"))]
         self.lens = S.camera.data.dof.use_dof
@@ -888,8 +889,9 @@ class Cycles:
             setattr(o, k, v)
         self.kept = []
 
-    def path_trace(self, clock, box=None, lens=False, plain=False, rim=0):
-        """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered. rim: that many pixels more on every side."""
+    def path_trace(self, clock, box=None, lens=False, plain=False, rim=0, raw=False):
+        """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered. rim: that many pixels more on every side.
+        raw: self.raw gets the picture before the denoiser, albedo and normal."""
         if not plain:
             self.sharp()
         r = self.S.render
@@ -901,7 +903,7 @@ class Cycles:
             for (o, name, _), v in zip(was, (was[0][2] * k, d.shift_x / k, d.shift_y / k, W + 2 * rim, H + 2 * rim)):
                 setattr(o, name, v)
             try:
-                return self.path_trace(clock, box, lens, plain)
+                return self.path_trace(clock, box, lens, plain, raw=raw)
             finally:
                 for o, name, v in was:
                     setattr(o, name, v)
@@ -911,10 +913,22 @@ class Cycles:
             r.border_min_x, r.border_max_x, r.border_min_y, r.border_max_y = box[0] / W, box[2] / W, 1 - box[3] / H, 1 - box[1] / H
         p = os.path.join(self.tmp, "v.exr")
         s = self.S.render.image_settings
-        s.file_format, s.color_mode, s.color_depth, s.exr_codec = "OPEN_EXR", "RGBA", "16", "NONE"
+        if raw and hasattr(s, "media_type"):
+            s.media_type = "MULTI_LAYER_IMAGE"
+        s.file_format, s.color_mode, s.color_depth, s.exr_codec = "OPEN_EXR_MULTILAYER" if raw else "OPEN_EXR", "RGBA", "16", "NONE"
         self.S.render.filepath = p
         self.S.camera.data.dof.use_dof = lens
-        clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
+        layer = bpy.context.view_layer if bpy.context.scene == self.S else self.S.view_layers[0]
+        stored, layer.cycles.denoising_store_passes = layer.cycles.denoising_store_passes, raw
+        try:
+            clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
+        finally:
+            layer.cycles.denoising_store_passes = stored
+            if raw and hasattr(s, "media_type"):
+                s.media_type = "IMAGE"
+        if raw:
+            x, *self.raw = clock("read EXR", share.read, p, "Combined", "Noisy Image", "Denoising Albedo", "Denoising Normal")
+            return x
         return clock("read EXR", self.read, p)
 
     def parted(self, clock, strands, part, clouds, rim, clean=True):
@@ -1132,27 +1146,36 @@ def shot(a, clock, film, E, C, big, out, lamps):
     strands = {k[0] for k in film.hair if film.first.table.get(k)}
     apart = a.apart and bool(strands) and not lamps.groups and not a.partial
     V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, (big[0] + 2 * rim, big[1] + 2 * rim), len(lamps.groups), apart)
-    each, slot, share = [], {}, {}
+    each, slot, share_of, raws = [], {}, {}, {}
+    together = a.share and not (lamps.groups or apart or a.partial)
 
     def light(f, g, box=None):
         """g: -1 with the changing lamps off, otherwise that group alone added."""
         lamps.set(lamps.groups[g] if not isinstance(g, str) and g >= 0 else None)
         kept = a.views and os.path.join(a.views, f"{f:04d}-{clock('fingerprint', fingerprint, S, film, f, g, box)}.npy")
-        if kept and os.path.exists(kept):
+        if kept and os.path.exists(kept) and (not together or os.path.exists(kept[:-4] + "-raw.npy")):
             each.append(0.)
             clock["views reused"] = clock.get("views reused", 0) + 1
+            if together:
+                raws[f] = list(np.load(kept[:-4] + "-raw.npy"))
             return np.load(kept)
         t = time.perf_counter()
-        rgb = C.parted(clock, strands, g, film.glow, rim) if g in ("bare", "hair", "cloud") else C.path_trace(clock, box, rim=rim)
+        rgb = C.parted(clock, strands, g, film.glow, rim) if g in ("bare", "hair", "cloud") else C.path_trace(clock, box, rim=rim, raw=together)
         each.append(round(time.perf_counter() - t, 3))
+        if together:
+            raws[f] = C.raw
         if kept:
             os.makedirs(a.views, exist_ok=True)
             np.save(kept, rgb.astype(np.float16))
+            if together:
+                np.save(kept[:-4] + "-raw.npy", np.stack(raws[f]))
         return rgb
 
     def view(f, boxes=None):
         k = slot[f] = len(slot)
         clock("frame_set", film.seek, f)                       # sets the camera anew, so the rim has to come after it
+        if together:                                           # with the same noise in every view there would be nothing to gain
+            S.cycles.use_animated_seed, S.cycles.seed = False, f * 7919 % 2 ** 31
         if boxes is None:
             base = light(f, "bare" if apart else -1)
             hair = light(f, "hair") if apart else None
@@ -1164,10 +1187,10 @@ def shot(a, clock, film, E, C, big, out, lamps):
         if film.table:
             E.pose(film.poses[f][0])
         if boxes is None:
-            share[f] = 1.
+            share_of[f] = 1.
             clock("store view", E.record, V, k, film.wide(f, big, rim), base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))], hair)
         else:
-            share[f] = round(sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / (big[0] * big[1]), 3)
+            share_of[f] = round(sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / (big[0] * big[1]), 3)
             clock("store view", E.patch, V, k, film.cams[f], pieces)
 
     checks = list(log) if a.partial else []
@@ -1196,6 +1219,27 @@ def shot(a, clock, film, E, C, big, out, lamps):
                     view(m)
                     todo += [(p_, m), (m, q_)]
     pick = sorted(slot)
+    if together and len(pick) > 1:
+        try:
+            clean = clock("share: start denoiser", share.Denoiser, E.d.is_cuda)
+        except OSError as e:
+            print(f"framethrift V2: views do not share, {e}", flush=True)
+            clean = None
+        if clean:
+            order, new, had = list(slot), {}, []
+            for f in pick:
+                if film.table:
+                    clock("refit", E.pose, film.poses[f][0])
+                i = pick.index(f)
+                near = [slot[g] for g in pick[max(i - E.sides, 0):i] + pick[i + 1:i + 1 + E.sides]]
+                x, n = clock("share: gather", E.shared, V, slot[f], near, [raws[g] for g in order])
+                had.append(round(n, 2))
+                new[f] = clock("share: denoise", clean, *x)
+            for f in pick:                                     # only now: until here every view was compared with what it knew alone
+                engine.wp.copy(V.rgb[slot[f]], engine.wp.array(new[f], dtype=engine.wp.vec3, device=E.d))
+            clean.close()
+            print(f"framethrift V2: {len(pick)} views share their samples, each now has {np.mean(had):.2f} times its own ({clean.kind})", flush=True)
+        raws.clear()
     engine.wp.synchronize()
     rays, t_frames, moments, doubt, filled = [], [], [], [], []
     for f in F:
@@ -1223,7 +1267,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
     pick = sorted(slot)
     if filled:
         print(f"framethrift V2: holes in {sum(q > 0 for q in filled)} frames filled by plain Cycles, {100 * sum(filled) / len(F):.2f}% of all pixels", flush=True)
-    return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, rim=rim, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
+    return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, rim=rim, checks=checks, probes=probes, unseen=left, share={f: share_of[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 
 def main(argv=None, seek=None):
@@ -1250,6 +1294,7 @@ def main(argv=None, seek=None):
     p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
     p.add_argument("--candidates", type=int, default=8)
     p.add_argument("--apart", action=argparse.BooleanOptionalAction, default=False, help="experiment, about .2 dB for a third more path tracing: hair gets a picture of its own in every view, so that it does not mix with what is behind it")
+    p.add_argument("--share", action=argparse.BooleanOptionalAction, default=False, help="views average their raw samples where they see the same surface, before the denoiser: for fewer --samples")
     p.add_argument("--first", type=int, default=16); p.add_argument("--most", type=int, default=32)
     p.add_argument("--many", type=int, default=64, help="lens samples a pixel looked up in the frame's own sharp picture; only where that has no answer --first rays go through the scene. 0: all of them do")
     p.add_argument("--limit", type=float, default=.002, help="noise of a pixel above which it gets all lens rays")

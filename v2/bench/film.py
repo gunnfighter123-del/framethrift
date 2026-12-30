@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """V2 against plain Cycles in the same time on a scene that a script builds, on the graphics card. One job per process, so that a tour can stop between jobs:
-blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), v2half (half the samples in the views), auto, cyc (plain Cycles as auto would do it), plainq, plainhalf, plain (need v2q, v2half, v2), own, ref (512 samples, 6 frames), compare (needs the others)
+blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), v2half (half the samples in the views), v2share (the same, views share them), auto, cyc (plain Cycles as auto would do it), plainq, plainhalf, plain (need v2q, v2half, v2), own, ref (512 samples, 6 frames), compare (needs the others)
 Files: OUT/SCENE/MODE-RUN/0001.bmp or .npy and OUT/SCENE/MODE-RUN.json. PACKAGE holds mekan.py, plan.json and tarif/SCENE.json, or cal.py, vapur.blend and SCENE.npz (wide pictures, characters with hair). There, own is the setting that film is made with."""
 import json, os, sys, time
 import bpy, numpy as np
@@ -103,11 +103,11 @@ if mode == "compare":
     json.dump(res, open(f"{W}/compare.json", "w"), indent=1); sys.exit()
 
 S, seek = setup()
-if mode in ("v2", "auto", "v2q", "cyc", "v2half"):
+if mode in ("v2", "auto", "v2q", "cyc", "v2half", "v2share"):
     sys.path[:0] = [REPO, REPO + "/v2"]; import render
     render.T0 = time.time()
     render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", dict(auto="auto", cyc="cycles").get(mode, "v2")]
-                + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else ["--samples", str(max(4, OWN[0] // 2))] if mode == "v2half" else []), seek)
+                + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else ["--samples", str(max(4, OWN[0] // 2))] + ["--share"] * (mode == "v2share") if mode in ("v2half", "v2share") else []), seek)
     sys.exit()
 os.makedirs(name, exist_ok=True); im = S.render.image_settings; im.file_format, im.color_mode, im.color_depth = "BMP", "RGB", "8"   # uncompressed like the raw frames of V2
 

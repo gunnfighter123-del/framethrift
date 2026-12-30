@@ -429,6 +429,99 @@ def k_clean(obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32,
 
 
 @wp.kernel
+def k_spot(s: Scene, V: Views, i: wp.int32, W: wp.int32, H: wp.int32, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2)):
+    """What a pixel of a view looks at: twice the triangle, plus one if it moves."""
+    y, x = wp.tid()
+    c = V.cam[i]
+    h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
+    tri[y, x] = h.tri * 2 + h.moves
+    uv[y, x] = wp.vec2(h.u, h.v)
+    nrm[y, x] = h.n
+    away[y, x] = h.d
+    if h.obj >= 0:
+        away[y, x] = h.p
+
+
+@wp.func
+def half(a: wp.vec3h) -> wp.vec3:
+    return wp.vec3(float(a[0]), float(a[1]), float(a[2]))
+
+
+@wp.kernel
+def k_share(V: Views, i: wp.int32, k: wp.int32, still: wp.float32, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
+            albedo: wp.array(dtype=wp.vec3h, ndim=2), raw2: wp.array(dtype=wp.vec3h, ndim=2), albedo2: wp.array(dtype=wp.vec3h, ndim=2), normal2: wp.array(dtype=wp.vec3h, ndim=2),
+            rgb: wp.array(dtype=wp.vec4, ndim=2), alb: wp.array(dtype=wp.vec4, ndim=2), nor: wp.array(dtype=wp.vec4, ndim=2)):
+    """Adds to the pixels of view i the raw samples view k has of the same surface points. V.rgb still holds what the denoiser made of each view alone."""
+    y, x = wp.tid()
+    c = V.cam[k]
+    H = V.rgb.shape[1]
+    W = V.rgb.shape[2]
+    obj = V.obj[i, y, x]
+    p = away[y, x]
+    n = nrm[y, x]
+    turn = float(0.0)
+    if obj < 0:
+        p = c.eye + p * FAR
+    elif tri[y, x] % 2 == 1:
+        t = tri[y, x] / 2 * 3
+        a = V.moving[k, t]
+        b = V.moving[k, t + 1]
+        e = V.moving[k, t + 2]
+        at = uv[y, x]
+        p = a * at[0] + b * at[1] + e * (1.0 - at[0] - at[1])
+        m = wp.normalize(wp.cross(b - a, e - a))
+        turn = wp.acos(wp.clamp(wp.abs(wp.dot(m, wp.normalize(n))), 0.0, 1.0)) + still
+        n = m
+    s = screen(c, p)
+    if s[2] <= 0.0:
+        return
+    fx = (s[0] * 0.5 + 0.5) * float(W)
+    fy = (0.5 - s[1] * 0.5) * float(H)
+    xi = int(wp.floor(fx))
+    yi = int(wp.floor(fy))
+    if xi < 0 or yi < 0 or xi >= W or yi >= H:
+        return
+    if V.obj[k, yi, xi] != obj:
+        return
+    w = float(1.0)
+    if V.ok[i, y, x] != wp.uint8(2) or V.ok[k, yi, xi] != wp.uint8(2):     # an edge or strands: only a pixel that falls on the same place
+        dx = fx - float(xi) - 0.5
+        dy = fy - float(yi) - 0.5
+        w = 1.0 - wp.sqrt(dx * dx + dy * dy)
+        if w <= 0.0:
+            return
+    if obj >= 0:                                               # as in lookup()
+        slack = 0.004 * s[2] + 1e-4
+        if obj >= HAIR:
+            slack = 0.03 * s[2]
+        q = c.eye + direction(c, (float(xi) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(yi) + 0.5) / float(H) * 2.0) * V.z[k, yi, xi]
+        if wp.abs(wp.dot(q - p, n)) > slack:
+            return
+        if obj < HAIR:
+            lean = wp.max(wp.abs(wp.dot(wp.normalize(n), wp.normalize(p - c.eye))), 0.2)
+            if wp.length(q - p) > 3.0 * s[2] * 2.0 * wp.length(c.right) / (float(W) * lean):
+                return
+    a2 = half(albedo2[yi, xi])
+    alb[y, x] += wp.vec4(a2[0], a2[1], a2[2], 1.0) * w
+    if turn < 0.05:
+        n2 = half(normal2[yi, xi])
+        nor[y, x] += wp.vec4(n2[0], n2[1], n2[2], 1.0) * w
+    a1 = half(albedo[y, x])
+    r = wp.vec3((a1[0] + 0.02) / (a2[0] + 0.02), (a1[1] + 0.02) / (a2[1] + 0.02), (a1[2] + 0.02) / (a2[2] + 0.02))
+    mean = (r[0] + r[1] + r[2]) / 3.0
+    if mean > 1.6 or mean < 0.625:                             # another colour: not the same spot after all
+        return
+    t1 = V.rgb[i, y, x]
+    t2 = wp.cw_mul(V.rgb[k, yi, xi], r)
+    l1 = t1[0] * 0.3 + t1[1] * 0.6 + t1[2] * 0.1 + 0.002
+    l2 = t2[0] * 0.3 + t2[1] * 0.6 + t2[2] * 0.1 + 0.002
+    d = 2.0 * wp.abs(l1 - l2) / (l1 + l2) / 0.3                # the light has changed, or it is a reflection
+    w = w / (1.0 + d * d * d * d) / (1.0 + (turn / 0.05) * (turn / 0.05))
+    g = wp.cw_mul(half(raw2[yi, xi]), r)
+    rgb[y, x] += wp.vec4(g[0], g[1], g[2], 1.0) * w
+
+
+@wp.kernel
 def k_first(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
             out: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), tiles: wp.array(dtype=wp.float32, ndim=2)):
     y, x = wp.tid()
@@ -1061,6 +1154,25 @@ class Engine:
             wp.copy(V.base[k] if lamps else V.rgb[k], up(rgb))
             for g, x in enumerate(lamps):
                 wp.copy(V.lamp[k][g], up(x))
+
+    def shared(self, V, i, others, raw):
+        """View i, posed now, averaged with what the views `others` saw of the same surface points. raw: per view its picture before the denoiser,
+        albedo and normal, half floats. Returns the three for the denoiser and how many views a pixel now has on average."""
+        H, W = V.obj.shape[1:]
+        z = lambda t: wp.zeros((H, W), dtype=t, device=self.d)
+        up = lambda x: wp.array(np.ascontiguousarray(x, np.float16), dtype=wp.vec3h, device=self.d)
+        tri, uv, nrm, away = z(wp.int32), z(wp.vec2), z(wp.vec3), z(wp.vec3)
+        wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, uv, nrm, away], device=self.d)
+        own = [np.nan_to_num(x.astype(np.float32)) for x in raw[i]]
+        sums = [wp.array(np.dstack([x, np.ones((H, W), np.float32)]), dtype=wp.vec4, device=self.d) for x in own]
+        albedo = up(np.clip(raw[i][1], 0, 1))
+        for k in others:
+            far = 0.
+            if self.S.has_move:
+                far = float(np.median(np.linalg.norm(wp.clone(V.moving[k][::97]).numpy() - wp.clone(V.moving[i][::97]).numpy(), axis=1))) / (self.size * 33)
+            wp.launch(k_share, (H, W), [V, i, k, far, tri, uv, nrm, away, albedo, up(raw[k][0]), up(np.clip(raw[k][1], 0, 1)), up(raw[k][2]), *sums], device=self.d)
+        sums = [x.numpy() for x in sums]
+        return [x[..., :3] / x[..., 3:] for x in sums], float(sums[0][..., 3].mean())
 
     def lamps(self, V, ratios, views):
         """Puts the changing lamps of these views at the power they have now."""
