@@ -2,7 +2,7 @@
 """framethrift V2 prototype: blender -b scene.blend -P v2/render.py -- --out frames/ [--video out.mp4]
 Cycles path traces a few sharp views, engine.py makes every output frame out of them on the GPU. Experimental:
 volumes and displacement are not handled, see-through things only roughly. See v2/README.md."""
-import argparse, hashlib, json, os, queue, shutil, subprocess, sys, tempfile, threading, time
+import argparse, hashlib, json, os, queue, shutil, subprocess, sys, tempfile, threading, time, weakref
 T0 = time.time()
 HERE = os.path.dirname(os.path.abspath(__file__))
 if os.environ.get("FT2_PACKAGES"):
@@ -194,6 +194,44 @@ class Between:
         return worst
 
 
+class Kept:
+    """The moving triangles of one frame on disk: those of a long shot with fine characters do not fit into 16 GB beside Blender."""
+
+    def __init__(self, path, there, wide):
+        self.path, self.at, self.width, start = path, {}, {}, 0
+        with open(path, "wb") as h:
+            for k, q in there.items():
+                self.at[k] = None
+                if q is not None:
+                    self.at[k], self.width[k] = (start, len(q)), wide(q)
+                    h.write(np.ascontiguousarray(q, np.float32).tobytes())
+                    start += len(q)
+
+    def __iter__(self):
+        return iter(self.at)
+
+    def __contains__(self, k):
+        return k in self.at
+
+    def __getitem__(self, k):
+        return None if self.at[k] is None else np.fromfile(self.path, np.float32, self.at[k][1] * 9, offset=self.at[k][0] * 36).reshape(-1, 3, 3)
+
+    def get(self, k):
+        return self[k] if k in self.at else None
+
+
+class Poses:
+    """All moving triangles of a frame in one piece, put together when asked for."""
+
+    def __init__(self, there, put, ids):
+        self.there, self.put, self.ids, self.last = there, put, ids, (None, None)
+
+    def __getitem__(self, f):
+        if self.last[0] != f:
+            self.last = f, self.put(self.there[f])
+        return self.last[1], self.ids
+
+
 class Film:
     """Everything Blender knows about the shot. A third of the frames is read first, enough to choose the method; more() reads the rest."""
 
@@ -211,7 +249,7 @@ class Film:
                     self.heard_lit.add(i.original.name_full)
         self.seek(frames[0])
         self.first = first = ft.Geometry()
-        self.bound, self.under, self.begin, self.visible, self.bent, self.formula = {}, {}, {}, set(), {}, {}
+        self.bound, self.under, self.begin, self.visible, self.bent, self.formula, self.folder = {}, {}, {}, set(), {}, {}, None
         for ob in S.objects:
             if ob.type == "MESH" and any(q.type in ("BEVEL", "BOOLEAN", "DECIMATE", "WELD", "MASK", "REMESH", "NODES") for q in ob.modifiers) and len(ob.data.polygons):
                 self.under[ob.name_full] = self.base(ob, np.array(ob.evaluated_get(dg).matrix_world, np.float32))
@@ -230,6 +268,16 @@ class Film:
             self.follow_formula()
             self.look_at(left)
         return bool(left)
+
+    @staticmethod
+    def width(t):
+        return float(np.ptp(t.reshape(-1, 3)[::len(t) // 5000 + 1], axis=0).sum())
+
+    def keep(self, f, there):
+        if self.folder is None and sum(q.nbytes for q in there.values() if q is not None) * len(self.all) > 5e8:
+            self.folder = tempfile.mkdtemp(prefix="ft2-poses-")
+            weakref.finalize(self, shutil.rmtree, self.folder, True)
+        return Kept(os.path.join(self.folder, f"{f}.bin"), there, self.width) if self.folder else there
 
     def follow_formula(self):
         """Objects whose frames in between can be worked out instead of read."""
@@ -261,7 +309,7 @@ class Film:
             self.seek(f)
             self.cams[f] = self.camera()
             self.now = f
-            there[f] = self.away(self.cams[f])
+            there[f] = self.keep(f, self.away(self.cams[f]))
             for n in self.heard_lit:
                 state.setdefault(n, {})[f] = self.look(n)
             self.expo[f] = S.view_settings.exposure
@@ -293,13 +341,16 @@ class Film:
         base = {k: first.tri[s:s + n] for k, (s, n) in self.table.items()}
         self.move_ids = np.concatenate([np.full(n, self.number(k), np.int32) for k, (_, n) in self.table.items()]) if self.table else np.zeros(0, np.int32)
         put = lambda q: np.concatenate([base[k] if k not in q else self.gone(base[k]) if q[k] is None else q[k] for k in base])
-        self.poses = {f: (put(q), self.move_ids) for f, q in there.items()} if self.table else {}
-        at = np.cumsum([0] + [n for _, n in self.table.values()])
-        for f, (p, _) in self.poses.items():                   # one copy in memory, not two
-            there[f] = {k: p[at[i]:at[i + 1]] for i, k in enumerate(self.table) if there[f].get(k) is not None} | {k: None for k in there[f] if there[f][k] is None}
+        self.poses = Poses(there, put, self.move_ids) if self.table else {}
         # the search tree is built once and then only stretched: build it with every object unfolded, not shrunk to a point
-        wide = lambda t: float(np.ptp(t.reshape(-1, 3)[::len(t) // 5000 + 1], axis=0).sum())
-        best = {k: max([base[k]] + [q[k] for q in list(there.values())[::4] if q.get(k) is not None], key=wide) if k in self.extra or any(k in q and (q[k] is None or wide(q[k]) == 0) for q in there.values()) else base[k] for k in base}
+        width = lambda q, k: q.width.get(k, 0.) if isinstance(q, Kept) else 0. if q[k] is None else self.width(q[k])
+        best = dict(base)
+        for k in base:
+            some = [(width(q, k), n) for n, q in enumerate(there.values()) if k in q]
+            if k in self.extra or any(w == 0 for w, _ in some):
+                w, n = max(some, default=(0., 0))
+                if w > self.width(base[k]):
+                    best[k] = list(there.values())[n][k]
         self.spread = (np.concatenate(list(best.values())), self.move_ids) if self.table else None
         self.open = {f: ([c for c, _ in v], [put(q) for _, q in v] if self.table else None) for f, v in shut.items()}
         self.still = self.gather(first, {k: v for k, v in first.table.items() if k not in moves and k in self.visible})

@@ -63,6 +63,22 @@
 "1920",
 "0"
 ],
+"klip09-v2-11": [
+"-b",
+"--python-exit-code",
+"1",
+"-P",
+"REPO/v2/bench/film.py",
+"--",
+"WORK/vapur",
+"klip09",
+"v2",
+"WORK/film",
+"20",
+"68",
+"1920",
+"1"
+],
 "klip09-compare-10": [
 "-b",
 "--python-exit-code",

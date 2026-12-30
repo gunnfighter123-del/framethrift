@@ -5,6 +5,7 @@ Light and visibility are sampled apart. Light comes from a handful of path trace
 Every output frame only shoots cheap visibility rays: through the lens, over the pixel, and asks for each hit which view
 saw that very surface point. Nothing is shaded twice, so depth of field and edges can take many samples.
 """
+import os
 import numpy as np
 import warp as wp
 
@@ -628,6 +629,8 @@ def blackman_harris(width):
 
 
 class Engine:
+    # Warp builds trees on the card unless told otherwise: fast to build, slow to trace, and here one tree serves the whole shot
+    tree = dict(bvh_constructor=os.environ.get("FT2_TREE") or "sah")
     sides = 5              # views asked before and after a frame
 
     def __init__(self, W, H, filter_width=1.5, device=None):
@@ -646,7 +649,7 @@ class Engine:
         """Triangles that never move: (n, 3, 3) and the number of the object of each."""
         if not len(tri):
             tri, obj = np.full((1, 3, 3), 1e8, np.float32), np.zeros(1, np.int32)
-        self.m0 = wp.Mesh(wp.array(tri.reshape(-1, 3), dtype=wp.vec3, device=self.d), wp.array(np.arange(len(tri) * 3, dtype=np.int32), device=self.d))
+        self.m0 = wp.Mesh(wp.array(tri.reshape(-1, 3), dtype=wp.vec3, device=self.d), wp.array(np.arange(len(tri) * 3, dtype=np.int32), device=self.d), **self.tree)
         self.S.still, self.S.still_obj = self.m0.id, wp.array(obj, dtype=wp.int32, device=self.d)
 
     def moving(self, tri, obj):
@@ -654,7 +657,7 @@ class Engine:
         if len(tri):
             p = wp.array(tri.reshape(-1, 3), dtype=wp.vec3, device=self.d)
             self.S.move_obj, self.S.move_pts = wp.array(obj, dtype=wp.int32, device=self.d), p
-            self.m1 = wp.Mesh(wp.clone(p), wp.array(np.arange(len(tri) * 3, dtype=np.int32), device=self.d))
+            self.m1 = wp.Mesh(wp.clone(p), wp.array(np.arange(len(tri) * 3, dtype=np.int32), device=self.d), **self.tree)
             self.S.move = self.m1.id
 
     def pose(self, tri):
