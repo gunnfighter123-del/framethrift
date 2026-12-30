@@ -171,7 +171,7 @@ class Film:
                     self.heard_lit.add(i.original.name_full)
         self.seek(frames[0])
         self.first = first = ft.Geometry()
-        self.bound, self.under, self.visible = {}, {}, set()
+        self.bound, self.under, self.begin, self.visible = {}, {}, {}, set()
         for ob in S.objects:
             if ob.type == "MESH" and any(q.type in ("BEVEL", "BOOLEAN", "DECIMATE", "WELD", "MASK", "REMESH", "NODES") for q in ob.modifiers) and len(ob.data.polygons):
                 self.under[ob.name_full] = self.base(ob, np.array(ob.evaluated_get(dg).matrix_world, np.float32))
@@ -200,8 +200,7 @@ class Film:
         for f in frames:
             self.seek(f)
             self.cams[f] = self.camera()
-            there[f] = self.away()
-            self.leave_out([there[f]], self.cams[f])
+            there[f] = self.away(self.cams[f])
             for n in self.heard_lit:
                 state.setdefault(n, {})[f] = self.look(n)
             self.expo[f] = S.view_settings.exposure
@@ -227,7 +226,7 @@ class Film:
         moves = set().union(*there.values(), *(q[1] for v in shut.values() for q in v))
         cams = list(self.cams.values()) + [q[0] for v in shut.values() for q in v]
         for k, (s, n) in first.table.items():                  # what no frame ever shows needs no ray
-            if k not in self.visible and any(self.inside(first.tri[s:s + n], c) for c in cams):
+            if k not in self.visible and any(self.inside(b, c) for b in [self.box(first.tri[s:s + n])] for c in cams):
                 self.visible.add(k)
         self.table = {k: v for k, v in first.table.items() if k in moves and k in self.visible}
         base = {k: first.tri[s:s + n] for k, (s, n) in self.table.items()}
@@ -277,9 +276,14 @@ class Film:
         return got if np.abs(a - b).max() < .02 * (b[1] - b[0]).max() else None
 
     @staticmethod
-    def inside(tri, c, more=0.):
-        """Whether a box around these triangles may be in the picture, blur included."""
-        a, b = tri.min((0, 1)), tri.max((0, 1))
+    def box(p):
+        p = p.reshape(-1, 3)
+        return np.stack([p.min(0), p.max(0)])
+
+    @staticmethod
+    def inside(box, c, more=0.):
+        """Whether this box may be in the picture, blur included."""
+        a, b = box
         q = np.array([[(a, b)[i >> k & 1][k] for k in range(3)] for i in range(8)], float) - c["eye"]
         z = q @ c["forward"]
         if (z <= 1e-4).any():
@@ -294,7 +298,7 @@ class Film:
     def leave_out(self, moments, cam, more=0.):
         """Forgets where the objects are that this frame does not show. A moment of an open shutter counts only with the others."""
         for k in set().union(*moments):
-            if any(k in q and self.inside(q[k], cam, more) for q in moments):
+            if any(k in q and self.inside(self.box(q[k]), cam, more) for q in moments):
                 self.visible.add(k)
             else:
                 for q in moments:
@@ -337,8 +341,9 @@ class Film:
         else:
             self.S.frame_set(int(t // 1), subframe=t % 1)
 
-    def away(self):
-        """Triangles of every object that is not where it was in the first frame. Objects nobody touched are not read."""
+    def away(self, cam=None):
+        """Triangles of every object that is not where it was in the first frame. Objects nobody touched are not read.
+        cam: only what this camera shows; None for the others."""
         if len(self.changed) != self.known:                    # instances and children follow what changed
             self.known, self.follow, grew = len(self.changed), set(self.changed), True
             while grew:
@@ -356,12 +361,26 @@ class Film:
             if key in first.table and key not in self.extra and key[0] not in self.follow and up not in self.follow:
                 here.add(key)
                 continue
+            if cam and ob.type != "CURVES":                    # asking for the box is cheap, asking for the mesh subdivides it
+                m = np.array(inst.matrix_world, np.float32)
+                box = self.box(np.array(ob.bound_box, np.float32) @ m[:3, :3].T + m[:3, 3])
+                was = self.begin.setdefault(key, box)
+                if not self.inside(box, cam) and (key not in first.table or np.abs(box - was).max() > 1e-6):
+                    if key in first.table:
+                        out[key] = None
+                        here.add(key)
+                    continue
             if ob.type == "CURVES":
                 tri = None if key in self.bare else ribbons(ob, np.array(inst.matrix_world, np.float32), eye)
                 if tri is None:
                     self.bare.add(key)
                     continue
                 self.hair.add(key)
+                if cam and not self.inside(self.box(tri), cam):   # the box Blender keeps for hair may be an old one
+                    if key in first.table:
+                        out[key] = None
+                        here.add(key)
+                    continue
                 self.place(key, tri, out, here)
                 continue
             me = ob.data if ob.type == "MESH" else ob.to_mesh()
@@ -381,12 +400,15 @@ class Film:
             if ob.type != "MESH":
                 ob.to_mesh_clear()
             m = np.array(inst.matrix_world, np.float32)
-            tri = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)[ix].reshape(-1, 3, 3)
+            co = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)
+            tri = co[ix].reshape(-1, 3, 3)
             got = self.tied(key, ob, m, tri)
             self.place(key, tri if got is None else got, out, here)
         for key in first.table.keys() - here - self.extra:
             s, n = first.table[key]
             out[key] = self.gone(first.tri[s:s + n])
+        if cam:
+            self.visible.update(k for k in out if out[k] is not None)
         return out
 
     def place(self, key, tri, out, here):
