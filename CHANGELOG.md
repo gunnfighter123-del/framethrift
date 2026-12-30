@@ -7,9 +7,11 @@
 - The shot that 1.3.1 had made slower got back about half of it: 118 s, after 128 s with 1.3.1 and 110 s with 1.3.0.
 - Fixed: a long wall or floor that passes close to the camera was located in single precision, and some of its pixels were looked up many pixels away from where they belong. Now every pixel is right to a fraction of a pixel.
 - New: `--exr` writes linear half float EXR files. If the mist pass is on, it is in the file too, for fog added afterwards.
-- Fixed: the blurred outer rim of a thing in front could come out ragged while the focus is being pulled.
+- The blurred outer rim of a thing in front comes out ragged less often while the focus is being pulled. In our test two of four such frames are clean now, two still show it.
 - The scene is set up less often. That helps when a script builds every frame.
+- Not every shot got faster: one shot of our own film took as long as with 1.3.1 (233 s and 231 s), but is 1.1 dB closer to a full render.
 - With few samples framethrift gains little on a CPU: a 1920x1080 shot with 16 samples ran at 1.3x, because denoising and checking cost the same however few pixels are traced.
+- Known: a repair that ends on a strongly blurred edge can leave a faint step in single frames, as before.
 - Four more tests.
 
 ## 1.3.1 (2026-12-29)
