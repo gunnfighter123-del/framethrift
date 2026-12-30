@@ -2,9 +2,9 @@
 
 ## 1.4.0 (2026-12-30)
 
-- Finding out what is visible costs much less. The triangles are drawn by all threads, once instead of twice, and large ones no longer test every pixel of their box. In a film shot with 1.5 million triangles at 1920x1080 this step went from 2.6 s to 0.09 s per frame. It runs on the CPU, so it matters most next to a fast GPU: there it could take so long that framethrift gave up and rendered every frame in full. Not yet timed on a GPU.
-- Repairs are cut out more tightly, with a smaller margin, and the neighbours of a wrong spot are checked more strictly instead. Four of our test scenes (still room, glass, hair, mirror) take 8 to 15 % less time than with 1.3.1. The hair scene gained 0.3 dB, the glass scene lost 0.2 dB, the other two stayed the same (one run each, CPU).
-- The shot that 1.3.1 had made slower got back half of it: 120 s, after 128 s with 1.3.1 and 110 s with 1.3.0.
+- Finding out what is visible costs much less. The triangles are drawn by all threads, once instead of twice, and large ones no longer test every pixel of their box. In a film shot with 1.5 million triangles at 1920x1080 this step went from 2.6 s to 0.09 s per frame. It runs on the CPU, so it matters most next to a fast GPU. On an RTX 3060, 1.3.1 rendered every frame of another shot of that film in full and lost time (0.74x); this step is the likely reason. 1.4.0 has not been timed on a GPU yet.
+- Repairs are cut out more tightly, with a smaller margin, and the neighbours of a wrong spot are checked more strictly instead, down to specks of 4x4 pixels. Four of our test scenes (still room, glass, hair, mirror) take 8 to 15 % less time than with 1.3.1. The hair scene gained 0.5 dB, the still room and the mirror 0.1 dB, the glass scene lost 0.1 dB (one run each, CPU).
+- The shot that 1.3.1 had made slower got back about half of it: 118 s, after 128 s with 1.3.1 and 110 s with 1.3.0.
 - Fixed: a long wall or floor that passes close to the camera was located in single precision, and some of its pixels were looked up many pixels away from where they belong. Now every pixel is right to a fraction of a pixel.
 - New: `--exr` writes linear half float EXR files. If the mist pass is on, it is in the file too, for fog added afterwards.
 - Fixed: the blurred outer rim of a thing in front could come out ragged while the focus is being pulled.

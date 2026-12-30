@@ -1478,6 +1478,7 @@ class Job:
                 d = self.timed("audit", settle, F.img, d, F.obj, F.lone, a.audit, a.threshold)
             bad |= judge(d, img[..., -1], a.threshold * .6, self.enlarge)
             weak |= judge(d, img[..., -1], a.threshold * .3, self.enlarge)
+            weak |= cells(self.enlarge(size(d)) > a.threshold, .1)      # a speck, too small for judge() to tell from noise
         bad |= weak & (spread(bad.astype(np.float32), 1) > 0)          # what is wrong here is often a little wrong next door
         return bad, float(opened(bad).mean())
 
