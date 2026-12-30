@@ -8,39 +8,41 @@
 #else
 #define API
 #endif
-typedef struct { float c[4], b[3]; } V;
+typedef struct { double c[4], b[3]; } V;
+// In double: a wall that passes close to the camera is a huge sliver on the screen, and in single precision its corners
+// cancel out and points end up many pixels away.
 // A large triangle covers little of its box: solve for the ends of a row. Never too narrow, the test per pixel stays exact.
 // With spots in a pixel the row is a band ya..yb, wider by m on both sides.
-static inline int ends(float A, const float *sx, const float *sy, float ya, float yb, int x0, int x1, float m, int *a, int *b) {
+static inline int ends(double A, const double *sx, const double *sy, double ya, double yb, int x0, int x1, double m, int *a, int *b) {
     *a = x0; *b = x1;
     if (x1 - x0 <= 8) return 1;
-    float r = 1 / A, bx = (sy[2] - sy[0]) * r, by = -(sx[2] - sx[0]) * r, cx = -(sy[1] - sy[0]) * r, cy = (sx[1] - sx[0]) * r;
-    float dx[3] = {-bx - cx, bx, cx}, dy[3] = {-by - cy, by, cy}, lo = (float)x0, hi = (float)x1;
-    float c1 = -sx[0] * bx - sy[0] * by, c2 = -sx[0] * cx - sy[0] * cy, c[3] = {1 - c1 - c2, c1, c2};
+    double r = 1 / A, bx = (sy[2] - sy[0]) * r, by = -(sx[2] - sx[0]) * r, cx = -(sy[1] - sy[0]) * r, cy = (sx[1] - sx[0]) * r;
+    double dx[3] = {-bx - cx, bx, cx}, dy[3] = {-by - cy, by, cy}, lo = (double)x0, hi = (double)x1;
+    double c1 = -sx[0] * bx - sy[0] * by, c2 = -sx[0] * cx - sy[0] * cy, c[3] = {1 - c1 - c2, c1, c2};
     for (int k = 0; k < 3; k++) {
-        if (fabsf(dx[k]) < 1e-7f) continue;
-        float top = c[k] + fmaxf(dy[k] * ya, dy[k] * yb), big = fabsf(sx[0] * dx[k]) + fabsf(dy[k]) * (fabsf(sy[0]) + fabsf(yb)) + 1;
-        float s = (-1e-5f - top) / dx[k], e = 2 + m + 4e-6f * big / fabsf(dx[k]);        // e: rounding
-        if (dx[k] > 0) lo = fmaxf(lo, s - e); else hi = fminf(hi, s + e);
+        if (fabs(dx[k]) < 1e-7) continue;
+        double top = c[k] + fmax(dy[k] * ya, dy[k] * yb), big = fabs(sx[0] * dx[k]) + fabs(dy[k]) * (fabs(sy[0]) + fabs(yb)) + 1;
+        double s = (-1e-5 - top) / dx[k], e = 2 + m + 1e-12 * big / fabs(dx[k]);        // e: rounding
+        if (dx[k] > 0) lo = fmax(lo, s - e); else hi = fmin(hi, s + e);
     }
     *a = (int)lo; *b = (int)hi;
     return hi >= lo;
 }
 static void one(const V *p, int64_t id, int flat, int W, int H, float *z, int64_t *ib, float *ub, float *vb) {
-    float iw[3], sx[3], sy[3];
-    for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5f + .5f) * W - .5f; sy[k] = (.5f - p[k].c[1] * iw[k] * .5f) * H - .5f; }
-    float mx = fminf(sx[0], fminf(sx[1], sx[2])), Mx = fmaxf(sx[0], fmaxf(sx[1], sx[2])), my = fminf(sy[0], fminf(sy[1], sy[2])), My = fmaxf(sy[0], fmaxf(sy[1], sy[2]));
-    int x0 = (int)ceilf(fmaxf(mx, 0)), x1 = (int)floorf(fminf(Mx, W - 1)), y0 = (int)ceilf(fmaxf(my, 0)), y1 = (int)floorf(fminf(My, H - 1));
+    double iw[3], sx[3], sy[3];
+    for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5 + .5) * W - .5; sy[k] = (.5 - p[k].c[1] * iw[k] * .5) * H - .5; }
+    double mx = fmin(sx[0], fmin(sx[1], sx[2])), Mx = fmax(sx[0], fmax(sx[1], sx[2])), my = fmin(sy[0], fmin(sy[1], sy[2])), My = fmax(sy[0], fmax(sy[1], sy[2]));
+    int x0 = (int)ceil(fmax(mx, 0)), x1 = (int)floor(fmin(Mx, W - 1)), y0 = (int)ceil(fmax(my, 0)), y1 = (int)floor(fmin(My, H - 1));
     if (x1 < x0 || y1 < y0) return;
-    float A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (fabsf(A) < 1e-12f) return;
-    float r = 1 / A;
+    double A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (fabs(A) < 1e-12) return;
+    double r = 1 / A;
     for (int y = y0; y <= y1; y++) {
         int a, b; if (!ends(A, sx, sy, y, y, x0, x1, 0, &a, &b)) continue;
         for (int x = a; x <= b; x++) {
-        float l1 = ((x - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (y - sy[0])) * r, l2 = ((sx[1] - sx[0]) * (y - sy[0]) - (x - sx[0]) * (sy[1] - sy[0])) * r, l0 = 1 - l1 - l2;
-        if (l0 < -1e-5f || l1 < -1e-5f || l2 < -1e-5f) continue;
-        l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; float d = 1 / (l0 + l1 + l2); int64_t i = (int64_t)y * W + x;
-        float far = flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d;     // without perspective w says nothing about distance
+        double l1 = ((x - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (y - sy[0])) * r, l2 = ((sx[1] - sx[0]) * (y - sy[0]) - (x - sx[0]) * (sy[1] - sy[0])) * r, l0 = 1 - l1 - l2;
+        if (l0 < -1e-5 || l1 < -1e-5 || l2 < -1e-5) continue;
+        l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; double d = 1 / (l0 + l1 + l2); int64_t i = (int64_t)y * W + x;
+        float far = (float)(flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d);     // without perspective w says nothing about distance
         if (far < z[i] || (far == z[i] && id < ib[i])) { z[i] = far; ib[i] = id; ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
         }
     }
@@ -52,21 +54,21 @@ typedef struct {
 } Grid;
 static void draw(const V *p, int64_t id, int flat, const Grid *g) {
     if (!g->n) { one(p, id, flat, g->W, g->H, g->z, g->ib, g->ub, g->vb); return; }
-    float iw[3], sx[3], sy[3];
-    for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5f + .5f) * g->W - .5f; sy[k] = (.5f - p[k].c[1] * iw[k] * .5f) * g->H - .5f; }
-    float mx = fminf(sx[0], fminf(sx[1], sx[2])), Mx = fmaxf(sx[0], fmaxf(sx[1], sx[2])), my = fminf(sy[0], fminf(sy[1], sy[2])), My = fmaxf(sy[0], fmaxf(sy[1], sy[2]));
-    int x0 = (int)ceilf(fmaxf(mx - 2, 0)), x1 = (int)floorf(fminf(Mx + 2, g->W - 1)), y0 = (int)ceilf(fmaxf(my - 2, g->y0)), y1 = (int)floorf(fminf(My + 2, g->y1 - 1));
-    float A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (x1 < x0 || y1 < y0 || fabsf(A) < 1e-12f) return;
-    float r = 1 / A, ax = (sy[2] - sy[0]) * r, ay = -(sx[2] - sx[0]) * r, bx = -(sy[1] - sy[0]) * r, by = (sx[1] - sx[0]) * r;
+    double iw[3], sx[3], sy[3];
+    for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5 + .5) * g->W - .5; sy[k] = (.5 - p[k].c[1] * iw[k] * .5) * g->H - .5; }
+    double mx = fmin(sx[0], fmin(sx[1], sx[2])), Mx = fmax(sx[0], fmax(sx[1], sx[2])), my = fmin(sy[0], fmin(sy[1], sy[2])), My = fmax(sy[0], fmax(sy[1], sy[2]));
+    int x0 = (int)ceil(fmax(mx - 2, 0)), x1 = (int)floor(fmin(Mx + 2, g->W - 1)), y0 = (int)ceil(fmax(my - 2, g->y0)), y1 = (int)floor(fmin(My + 2, g->y1 - 1));
+    double A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (x1 < x0 || y1 < y0 || fabs(A) < 1e-12) return;
+    double r = 1 / A, ax = (sy[2] - sy[0]) * r, ay = -(sx[2] - sx[0]) * r, bx = -(sy[1] - sy[0]) * r, by = (sx[1] - sx[0]) * r;
     for (int y = y0; y <= y1; y++) {
-        int a, b; if (!ends(A, sx, sy, y - 2.f, y + 2.f, x0, x1, 2, &a, &b)) continue;
+        int a, b; if (!ends(A, sx, sy, y - 2., y + 2., x0, x1, 2, &a, &b)) continue;
         for (int x = a; x <= b; x++) {
         int64_t k = g->rank[(int64_t)y * g->W + x]; if (k < 0) continue;
         for (int s = 0; s < g->n; s++) {
-            float dx = x + g->spot[2 * s] - sx[0], dy = y + g->spot[2 * s + 1] - sy[0], l1 = dx * ax + dy * ay, l2 = dx * bx + dy * by, l0 = 1 - l1 - l2;
-            if (l0 < -1e-5f || l1 < -1e-5f || l2 < -1e-5f) continue;
-            l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; float d = 1 / (l0 + l1 + l2); int64_t i = k * g->n + s;
-            float far = flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d;
+            double dx = x + g->spot[2 * s] - sx[0], dy = y + g->spot[2 * s + 1] - sy[0], l1 = dx * ax + dy * ay, l2 = dx * bx + dy * by, l0 = 1 - l1 - l2;
+            if (l0 < -1e-5 || l1 < -1e-5 || l2 < -1e-5) continue;
+            l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; double d = 1 / (l0 + l1 + l2); int64_t i = k * g->n + s;
+            float far = (float)(flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d);
             if (far < g->z[i]) { g->z[i] = far; g->ib[i] = id; g->ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; g->vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
         }
         }
@@ -75,10 +77,10 @@ static void draw(const V *p, int64_t id, int flat, const Grid *g) {
 static void some(const float *tri, int64_t t0, int64_t t1, const float *M, const Grid *g_) {
     int flat = M[12] == 0 && M[13] == 0 && M[14] == 0;
     for (int64_t t = t0; t < t1; t++) {
-        V p[3]; int l = 1, R = 1, u = 1, o = 1, f = 1, in = 0; float d[3];
+        V p[3]; int l = 1, R = 1, u = 1, o = 1, f = 1, in = 0; double d[3];
         for (int k = 0; k < 3; k++) {
-            const float *q = tri + t * 9 + k * 3; float *c = p[k].c;
-            for (int j = 0; j < 4; j++) c[j] = M[j * 4] * q[0] + M[j * 4 + 1] * q[1] + M[j * 4 + 2] * q[2] + M[j * 4 + 3];
+            const float *q = tri + t * 9 + k * 3; double *c = p[k].c;
+            for (int j = 0; j < 4; j++) c[j] = (double)M[j * 4] * q[0] + (double)M[j * 4 + 1] * q[1] + (double)M[j * 4 + 2] * q[2] + M[j * 4 + 3];
             for (int j = 0; j < 3; j++) p[k].b[j] = j == k;
             l &= c[0] < -c[3]; R &= c[0] > c[3]; u &= c[1] < -c[3]; o &= c[1] > c[3]; f &= c[2] > c[3]; d[k] = c[2] + c[3]; in += d[k] > 0;
         }
@@ -87,7 +89,7 @@ static void some(const float *tri, int64_t t0, int64_t t1, const float *M, const
         V g[4]; int m = 0;
         for (int k = 0; k < 3; k++) {
             int j = (k + 1) % 3; if (d[k] > 0) g[m++] = p[k];
-            if ((d[k] > 0) != (d[j] > 0)) { float s = d[k] / (d[k] - d[j]); for (int e = 0; e < 4; e++) g[m].c[e] = p[k].c[e] + s * (p[j].c[e] - p[k].c[e]); for (int e = 0; e < 3; e++) g[m].b[e] = p[k].b[e] + s * (p[j].b[e] - p[k].b[e]); m++; }
+            if ((d[k] > 0) != (d[j] > 0)) { double s = d[k] / (d[k] - d[j]); for (int e = 0; e < 4; e++) g[m].c[e] = p[k].c[e] + s * (p[j].c[e] - p[k].c[e]); for (int e = 0; e < 3; e++) g[m].b[e] = p[k].b[e] + s * (p[j].b[e] - p[k].b[e]); m++; }
         }
         for (int k = 1; k + 1 < m; k++) { V h[3] = {g[0], g[k], g[k + 1]}; draw(h, t, flat, g_); }
     }

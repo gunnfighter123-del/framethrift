@@ -113,6 +113,23 @@ class Core(unittest.TestCase):
         x, y, z = b @ p
         np.testing.assert_allclose([x / -z, y / -z], [(2.5 / 64) * 2 - 1, 1 - (63.5 / 64) * 2], atol=1e-3)
 
+    def test_wall_right_beside_the_camera_stays_in_place(self):
+        """A long wall that passes the camera is a huge sliver on the screen. Every point must fall into its own pixel."""
+        W, H, a = 640, 360, .13
+        M = np.array([[1.8, 0, 0, 0], [0, 3.2, 0, 0], [0, 0, -1.0002, -.02], [0, 0, -1, 0]], np.float32)
+        turn = np.array([[np.cos(a), 0, np.sin(a)], [0, 1, 0], [-np.sin(a), 0, np.cos(a)]])
+        quads = [[(x, -1.5, 100), (x, -1.5, -100), (x, 1.2, -100), (x, 1.2, 100)] for x in (-.05, 1.5)] + [[(-3, -.05, 100), (3, -.05, 100), (3, -.05, -100), (-3, -.05, -100)]]
+        for q in quads:
+            tri = (np.array([[q[0], q[1], q[2]], [q[0], q[2], q[3]]]) @ turn.T).astype(np.float32)
+            _, i, u, v = ft.raster(tri, M, W, H)
+            y, x = np.nonzero(i >= 0)
+            self.assertGreater(len(x), 1000)
+            t, u, v = tri[i[y, x]].astype(float), u[y, x].astype(float), v[y, x].astype(float)
+            p = u[:, None] * t[:, 0] + v[:, None] * t[:, 1] + (1 - u - v)[:, None] * t[:, 2]
+            c = np.c_[p, np.ones(len(p))] @ M.T.astype(float)
+            off = np.hypot((c[:, 0] / c[:, 3] * .5 + .5) * W - .5 - x, (.5 - c[:, 1] / c[:, 3] * .5) * H - .5 - y)
+            self.assertLess(off.max(), .05)
+
     def test_orthographic_nearest_wins(self):
         if not ft.NATIVE:
             self.skipTest("no compiled library for this system")
