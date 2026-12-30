@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """framethrift V2 prototype: blender -b scene.blend -P v2/render.py -- --out frames/ [--video out.mp4]
 Cycles path traces a few sharp views, engine.py makes every output frame out of them on the GPU. Experimental:
-hair, volumes, displacement, transparency and objects that appear or disappear are not handled. See v2/README.md."""
+volumes and displacement are not handled, see-through things only roughly. See v2/README.md."""
 import argparse, hashlib, json, os, queue, shutil, subprocess, sys, tempfile, threading, time
 T0 = time.time()
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -333,6 +333,16 @@ class Film:
             off = np.abs(x[i + 1:j] - x[i] * (1 - w) - x[j] * w).max(1)
             worst = max(worst, (float(off.max()), F[i + 1 + int(off.argmax())]), key=lambda v: v[0])
         return worst[1]
+
+    def rim(self, W, scale):
+        """Pixels of a view beyond the frame: what is just outside is blurred into it by the lens."""
+        blur = max(c["lens"] / c["focus"] / float(np.linalg.norm(c["right"])) * W / 2 for c in self.cams.values())
+        return int(np.ceil(min(blur, .05 * W) * scale)) if blur >= 1 else 0
+
+    def wide(self, f, size, rim):
+        """The camera of a view with a rim; size without it."""
+        c, x, y = self.cams[f], 1 + 2 * rim / size[0], 1 + 2 * rim / size[1]
+        return dict(c, right=c["right"] * x, up=c["up"] * y, shift=(c["shift"][0] / x, c["shift"][1] / y))
 
     def seek(self, t):
         if self.hook:
@@ -681,6 +691,8 @@ def samples_for(work, big, a, C, clock, F, film):
         C.timing = max(t[1] - each, 0), each
     fixed, each = C.timing
     view = fixed * a.scale ** 2 + (a.samples or a.full_samples) * each       # a view has as many rays as a frame with full_samples
+    rim = film.rim(big[0], 1.)
+    view *= (big[0] + 2 * rim) * (big[1] + 2 * rim) / (big[0] * big[1])
     return (price(work, big, a) * view / len(F) + a.lens - fixed) / each
 
 
@@ -739,11 +751,23 @@ class Cycles:
             setattr(o, k, v)
         self.kept = []
 
-    def path_trace(self, clock, box=None, lens=False, plain=False):
-        """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered."""
+    def path_trace(self, clock, box=None, lens=False, plain=False, rim=0):
+        """box: x0, y0, x1, y1 in pixels from the top left; only that part is rendered. rim: that many pixels more on every side."""
         if not plain:
             self.sharp()
         r = self.S.render
+        if rim:
+            d, W, H = self.S.camera.data, r.resolution_x, r.resolution_y
+            tall = d.sensor_fit == "VERTICAL" or d.sensor_fit == "AUTO" and H > W
+            k, part = (H + 2 * rim) / H if tall else (W + 2 * rim) / W, "sensor_height" if d.sensor_fit == "VERTICAL" else "sensor_width"
+            was = [(d, part, getattr(d, part)), (d, "shift_x", d.shift_x), (d, "shift_y", d.shift_y), (r, "resolution_x", W), (r, "resolution_y", H)]
+            for (o, name, _), v in zip(was, (was[0][2] * k, d.shift_x / k, d.shift_y / k, W + 2 * rim, H + 2 * rim)):
+                setattr(o, name, v)
+            try:
+                return self.path_trace(clock, box, lens, plain)
+            finally:
+                for o, name, v in was:
+                    setattr(o, name, v)
         r.use_border = r.use_crop_to_border = box is not None
         if box:
             W, H = r.resolution_x, r.resolution_y
@@ -918,14 +942,15 @@ def shot(a, clock, film, E, C, big, out, lamps):
                 E.show(clock("plain", C.plain, clock, n))
                 out.q.put((f, clock("view transform and copy", lambda: E.shown(2. ** (S.view_settings.exposure - C.expo)).copy())))
                 t_frames.append(time.perf_counter() - t)
-            return dict(range=[F[0], F[-1]], method="cycles", same=round(same, 1), views=[], share={}, checks=log, probes=probes, unseen=left, doubt=[0], view_seconds=[], moving=len(film.table), lit=sorted(film.lit), rays=[(0, 0)] * len(F), t=t_frames, moments=[1])
+            return dict(range=[F[0], F[-1]], method="cycles", same=round(same, 1), views=[], rim=0, share={}, checks=log, probes=probes, unseen=left, doubt=[0], view_seconds=[], moving=len(film.table), lit=sorted(film.lit), rays=[(0, 0)] * len(F), t=t_frames, moments=[1])
     if clock("read scene", film.more):
         trees()
         for p, q in zip(pick, pick[1:]):                       # a flash in a frame that had not been read
             f = film.flashes(p, q, .3)
             if f is not None and len(pick) < 60:
                 pick = sorted({*pick, f})
-    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, big, len(lamps.groups))
+    rim = 0 if a.partial else film.rim(E.W, a.scale)
+    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, (big[0] + 2 * rim, big[1] + 2 * rim), len(lamps.groups))
     each, slot, share = [], {}, {}
 
     def light(f, g, box=None):
@@ -937,7 +962,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
             clock["views reused"] = clock.get("views reused", 0) + 1
             return np.load(kept)
         t = time.perf_counter()
-        rgb = C.path_trace(clock, box)
+        rgb = C.path_trace(clock, box, rim=rim)
         each.append(round(time.perf_counter() - t, 3))
         if kept:
             os.makedirs(a.views, exist_ok=True)
@@ -946,7 +971,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
 
     def view(f, boxes=None):
         k = slot[f] = len(slot)
-        clock("frame_set", film.seek, f)
+        clock("frame_set", film.seek, f)                       # sets the camera anew, so the rim has to come after it
         if boxes is None:
             base = light(f, -1)
         else:
@@ -955,7 +980,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
             E.pose(film.poses[f][0])
         if boxes is None:
             share[f] = 1.
-            clock("store view", E.record, V, k, film.cams[f], base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
+            clock("store view", E.record, V, k, film.wide(f, big, rim), base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
         else:
             share[f] = round(sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / (big[0] * big[1]), 3)
             clock("store view", E.patch, V, k, film.cams[f], pieces)
@@ -1013,7 +1038,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
     pick = sorted(slot)
     if filled:
         print(f"framethrift V2: holes in {sum(q > 0 for q in filled)} frames filled by plain Cycles, {100 * sum(filled) / len(F):.2f}% of all pixels", flush=True)
-    return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
+    return dict(range=[F[0], F[-1]], method="v2", same=round(same, 1) if planned else None, views=pick, rim=rim, checks=checks, probes=probes, unseen=left, share={f: share[f] for f in pick}, doubt=doubt, view_seconds=each, moving=len(film.table), lit=sorted(film.lit), rays=rays, t=t_frames, moments=moments)
 
 
 def main(argv=None, seek=None):
@@ -1078,7 +1103,7 @@ def main(argv=None, seek=None):
     total = time.time() - T0
     px = W * H
     t, rays, moments = ([x for q in logs for x in q[k]] for k in ("t", "rays", "moments"))
-    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "method", "same", "views", "share", "checks", "probes", "unseen", "doubt", "view_seconds", "moving", "lit")} for q in logs],
+    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "method", "same", "views", "share", "checks", "probes", "unseen", "rim", "doubt", "view_seconds", "moving", "lit")} for q in logs],
                renders=sum(len(q["view_seconds"]) for q in logs), lamp_groups=len(lamps.groups), seconds={k: round(v, 3) for k, v in clock.items()},
                frame_ms=dict(median=round(1e3 * float(np.median(t)), 2), worst=round(1e3 * max(t), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
                per_frame_ms=round(1e3 * total / len(F), 1), hard=round(float(np.mean([q[0] for q in rays])) / px, 4), harder=round(float(np.mean([q[1] for q in rays])) / px, 4),

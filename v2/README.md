@@ -148,14 +148,41 @@ V2 on walk with f/1.4, one run: 25 frames in 25.8 s from start to end, 3 views o
 3.2 GB of VRAM in use on the whole card. Raw frames were written, no video encoded. Quality at this size is not measured.
 A first start compiles the kernels, about 45 s once. Highest temperature 83 degrees, during the cost run on mirror. chaos was not run.
 
+## Hair, knitwear, blur: the ferry deck (cloud CPU, 480x270, 25 frames, one run)
+
+A film scene that is not the hospital: 1920x1080, two characters with 43,000 + 26,000 strands of hair, a knitted scarf, tea glasses, steam.
+Fog is added after rendering, so there is no volume. V2 could not do this scene before; what was missing and what it changed:
+
+| Change | Clip 9 | Clip 4 |
+|---|---|---|
+| Hair as ribbons facing the camera; the scarf, whose bevel makes another number of faces every frame, tied to its base mesh | 35.12 dB | |
+| Steam stays painted on what is behind it; pixels far out of focus share lens rays | 36.64 | 34.78 dB |
+| Views a little wider than the frame, for the lamp just outside whose blur reaches in | 36.78 | 36.38 |
+| Plain Cycles, samples from V2's own cost estimate (26 and 25) | **37.54** | **37.40** |
+| Flicker, V2 / Cycles | 1.18 / 2.15 | 1.14 / 2.22 |
+
+So V2 is .8 and 1.0 dB behind and flickers about half as much. This is no speed result: on a CPU the ray part is slow and the price is an estimate.
+On the card this film takes 8.75 s a frame as it is (framethrift 1.3.1: 11.8 s, it found nothing to keep). `bench/tour9.json` measures V2 there.
+Objects no frame shows are left out (1.94 to 1.02 million triangles), and the scene is read in 46 s instead of 62 s, same picture to the last digit.
+The hospital shots did not change by more than .15 dB (ses 38.79, uc 34.50, masa 36.31).
+
+Tried without gain: every frame with 2 samples, gathered over up to 49 frames along the surfaces, then the lens (shot masa, 216x384):
+
+| | dB | Flicker |
+|---|---|---|
+| Gathered raw, then denoised | 30.96 | 3.80 |
+| Denoised, then gathered | 31.02 | 2.21 |
+| Gathered with albedo and normal, then denoised | 32.41 | 3.16 |
+| Plain Cycles, 7 samples (about the same time by the card's line .53 + .135 s a sample, estimate) | 32.91 | 3.81 |
+
 ## Not handled
 
-Hair, volumes, displacement, transparency. A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
+Volumes, displacement, things that are half see-through and move over a background (their background is painted on them; steam the other way round). A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
 views and that they agree about is missed.
 
 ## Next
 
 0. Check the choice between V2 and plain Cycles on shots it has not seen, timed on the card.
-1. Finish `v2/bench/tour1.json` (only cost-chaos is left; finished jobs are skipped).
-2. Same scenes on the card at 1080p: V2, framethrift 1.0 and full renders against 1024 samples, at least 49 frames.
+1. `v2/bench/tour8.json` (shots V2 has not seen) and `tour9.json` (the ferry) on the card.
+2. The nine hospital shots again with wider views and shared lens rays: their lamps are blurred as well.
 3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.
