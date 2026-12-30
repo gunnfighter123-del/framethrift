@@ -202,6 +202,23 @@ Most of what is left: steam, which V2 stores as if painted on what is behind it;
 Curves (railings, the rim of the wheel) used to come twice, once as an instance of themselves; the two surfaces fought and left holes. Without the
 second: shot 38 of the third part 31.6 to 34.8 dB, and 6 views instead of 25.
 
+Five shots of the third part V2 had never seen (cloud, 480x270, 25 frames, reference 128 samples; Cycles gets 1.25 times V2's own price estimate, so this is
+an estimate of equal time, not a measurement):
+
+| Shot | V2, dB | Cycles, dB | Flicker V2 / Cycles | Price, samples a frame |
+|---|---|---|---|---|
+| 53, photograph on a wall | **41.27** | 38.89 | 1.00 / 1.39 | 3.0 |
+| 35, watch in a hand | **38.66** | 37.43 | 1.48 / 2.14 | 14.2 |
+| 41, ferry out of the fog | **37.18** | 36.19 | 1.77 / 1.99 | 2.4 |
+| 52, watch in a hand | **38.63** | 37.84 | .90 / 1.15 | 7.7 |
+| 38, wheel turning by itself | 34.76 | **37.30** | 2.03 / 1.68 | 17.6 |
+
+A glossy thing that turns is what V2 cannot do: it keeps the highlight on the wood instead of in the room. The price rule (above 10 samples: plain Cycles)
+picks the better one in four of the five.
+
+`near` no longer borrows a colour from more than 12 pixels away in space (lips for the inside of a mouth), and of answers that only know an edge those close in time
+count more. Clip 9 at 480x270 with all of it: 37.28 dB (plain Cycles, 26 samples: 37.54), clip 4: 36.99 (37.40).
+
 Tried without gain: 4 to 8 lens rays first and 16 only where neighbours cannot help (1920x1080, a sixteenth of the picture, against 192 rays).
 24 to 37 % fewer rays, but 49.5 to 51.2 dB instead of 56.5. The first tries were 43 dB: pixels whose few rays missed a lamp got no more of them and pulled the mean down.
 

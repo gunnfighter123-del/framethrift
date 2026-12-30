@@ -292,8 +292,17 @@ def side(V: Views, o: Near, first: wp.int32, last: wp.int32, h: Hit, sharp: wp.i
     g = wp.vec3(0.0)
     t = float(0.0)
     left = float(1.0)
+    edge = int(0)
+    close = float(0.0)
     for i in range(first, last):
         q = lookup(V, o.view[i], h, sharp)
+        if q[3] > 0.0 and q[3] < 0.1:                              # only known from an edge, as strands always are: of those near in time are the best
+            z = wp.abs(o.time[i] - o.now)
+            if edge == 0:
+                edge = 1
+                close = z
+            z = (z - close) / 6.0
+            q = wp.vec4(q[0], q[1], q[2], q[3] / (1.0 + z * z * z * z))
         if q[3] > 0.0:
             w = left * q[3]
             g += wp.vec3(q[0], q[1], q[2]) * w
