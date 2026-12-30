@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """python -m unittest discover tests     (needs the bpy module, or run inside Blender)"""
-import contextlib, io, os, sys, unittest
+import contextlib, io, os, shutil, sys, tempfile, unittest
 import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import framethrift as ft
@@ -24,6 +24,22 @@ class Core(unittest.TestCase):
             on = np.kron(ft.opened(bad), np.ones((ft.FINE, ft.FINE), bool))[:356, :640]
             closed = ft.spread((~on).astype(np.float32), ft.BLUR) > 0
             self.assertTrue((m[closed & ~full(bad)] < 1e-6).all())
+
+    def test_exr_files_come_back(self):
+        import bpy
+        rng, d = np.random.default_rng(7), tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        img = np.concatenate([rng.random((37, 53, 4), np.float32) * 3, np.zeros((37, 53, 1), np.float32) + .25], 2)
+        ft.write_exr(d + "/a.exr", {c: img[..., k] for k, c in enumerate("RGBA")})
+        im = bpy.data.images.load(d + "/a.exr")
+        im.alpha_mode = "CHANNEL_PACKED"
+        px = np.empty(37 * 53 * 4, np.float32)
+        im.pixels.foreach_get(px)
+        np.testing.assert_allclose(px.reshape(37, 53, 4)[::-1], img[..., :4], atol=2e-3)
+        ft.write_exr(d + "/b.exr", {"Layer.Combined." + c: img[..., k] for k, c in enumerate("RGBA")} | {"Layer.Mist.Z": img[..., 4]})
+        im = bpy.data.images.load(d + "/b.exr")
+        len(im.pixels)                                       # Blender opens the file only now
+        self.assertEqual(im.type, "MULTILAYER")
 
     def test_strips_cover_every_closed_square_once(self):
         rng = np.random.default_rng(6)

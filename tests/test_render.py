@@ -5,7 +5,7 @@
 
 Both use the same samples and seed, so what remains is the error of the reuse. A test fails when any 8x8 block of any
 frame is off by more than LIMIT of 255 levels on average. The tool itself repairs from about 8 levels on (--threshold .05)."""
-import contextlib, importlib.util, io, json, math, os, shutil, sys, tempfile, unittest
+import contextlib, importlib.util, io, json, math, os, shutil, sys, tempfile, re, types, unittest
 import bpy
 import numpy as np
 
@@ -112,6 +112,36 @@ def load(path):
     im.pixels.foreach_get(px)
     bpy.data.images.remove(im)
     return px.reshape(h, w, 4)[::-1] * 255
+
+
+def plain_exr(path):
+    """Channels of a ZIP compressed EXR, read independently of how the tool writes it."""
+    import struct, zlib
+    with open(path, "rb") as h:
+        raw, at, head = h.read(), 8, {}
+    while raw[at]:
+        name, kind, rest = raw[at:].split(b"\0", 2)
+        at += len(name) + len(kind) + 2
+        n, = struct.unpack_from("<i", raw, at)
+        head[name.decode()] = raw[at + 4:at + 4 + n]
+        at += 4 + n
+    x0, y0, x1, y1 = struct.unpack("<4i", head["dataWindow"])
+    W, H = x1 + 1, y1 + 1
+    names = re.findall(r"[A-Za-z][\w .]*(?=\0)", head["channels"].decode("latin1"))
+    out = []
+    for q in struct.unpack_from(f"<{-(-H // 16)}Q", raw, at + 1):
+        y, n = struct.unpack_from("<2i", raw, q)
+        z, size = raw[q + 8:q + 8 + n], min(16, H - y) * W * len(names) * 2
+        if n < size:
+            t = np.frombuffer(zlib.decompress(z), np.uint8).astype(np.int64)
+            t[1:] -= 128
+            t = (np.cumsum(t) % 256).astype(np.uint8)
+            half = np.empty(size, np.uint8)
+            half[0::2], half[1::2] = t[:(size + 1) // 2], t[(size + 1) // 2:]
+            z = half.tobytes()
+        out.append(np.frombuffer(z, "<f2").reshape(-1, len(names), W))
+    a = np.concatenate(out).astype(np.float32)
+    return {n: a[:, k] for k, n in enumerate(names)}
 
 
 def full(out, first=1, last=LAST, step=1):
@@ -435,6 +465,31 @@ class Render(unittest.TestCase):
             for f in (3, 4):                               # the wall above it, where it will be later
                 x, y = (load(f"{self.dir}/{q}/{f:04d}.png")[8:65, 60:180, :3] for q in ("tool", "full"))
                 self.assertLess(np.abs(x - y).max(), 14, f"a ghost in frame {f}")
+
+    def test_exr_with_mist(self):
+        """Colour and mist of the layered file equal those of Blender's own."""
+        s = world()
+        s.camera.data.dof.use_dof, s.camera.data.dof.focus_distance = True, 4.
+        s.world.mist_settings.start, s.world.mist_settings.depth = 0, 10
+        bpy.context.view_layer.use_pass_mist = True
+        blend = self.dir + "/scene.blend"
+        bpy.ops.wm.save_as_mainfile(filepath=blend)
+        self.tool("--exr", "--end", "5")
+        bpy.ops.wm.open_mainfile(filepath=blend)
+        s = bpy.context.scene
+        R = ft.Renderer(s, types.SimpleNamespace(exr=True))
+        for f in (1, 3, 4):
+            R.seek(f)
+            want = R.full()
+            os.makedirs(self.dir + "/raw", exist_ok=True)
+            R.save(want, self.dir + "/raw/full.exr")
+            got = plain_exr(self.dir + f"/tool/{f:04d}.exr")
+            self.assertEqual(sorted(got), sorted(plain_exr(self.dir + "/raw/full.exr")))
+            x = np.stack([v for n, v in sorted(got.items())], 2)
+            y = np.stack([v for n, v in sorted(plain_exr(self.dir + "/raw/full.exr").items())], 2)
+            d = np.abs(ft.box_blur(x - y, 3))
+            self.assertLess(d.max(), .06, f"frame {f}")
+            self.assertGreater(y[..., -1].std(), .05)       # there is something in the mist pass
 
     def test_script_with_its_own_seek_still_sees_the_exposure(self):
         """The errors of a dark scene that is brightened afterwards count as bright as they look."""

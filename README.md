@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.3.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.3.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames (or [EXR](#options)) plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
@@ -135,6 +135,7 @@ Hair, even fog and real displacement are not in the visibility buffer; only the 
 | `--threshold` | 0.05 | error that triggers a repair, lower is stricter |
 | `--audit` | 4 | audit at 1/N resolution, 0 turns it off |
 | `--split` | 0.5 | share of the frame that needs path tracing at which it is rendered in full instead |
+| `--exr` | off | write linear half float EXR instead of PNG. If the mist pass is on in the view layer, it is in the file too and costs no extra render |
 | `--resume` | off | continue an interrupted render in the same folder; refuses if the settings changed |
 | `--cycles-device` | from the file | passed to Blender, for example `OPTIX` |
 

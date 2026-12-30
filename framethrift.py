@@ -12,7 +12,7 @@ For every frame it
      failed, the frame is rendered in full and becomes a new key frame.
 Needs nothing but Blender (numpy is bundled).
 """
-import argparse, copy, ctypes, importlib.util, json, math, os, platform, shutil, sys, tempfile, time, types
+import argparse, copy, ctypes, importlib.util, json, math, os, platform, shutil, struct, sys, tempfile, time, types, zlib
 from concurrent.futures import ThreadPoolExecutor
 import bpy
 import numpy as np
@@ -21,7 +21,7 @@ from mathutils import Vector
 VERSION = "1.3.1"
 CELL = 8            # what is judged as a whole, pixels
 FINE = 4            # granularity of the mask, pixels
-PAD = int(os.environ.get("PAYI","4"))             # extra border path traced around a repair: hides the seam and feeds the denoiser
+PAD = 4                         # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
 GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 
@@ -350,6 +350,74 @@ def denoise_on_gpu(S):
         print("framethrift: could not move denoising to the GPU:", e, flush=True)
 
 
+def file_format(settings, name):
+    if hasattr(settings, "media_type"):                  # Blender 5.0
+        settings.media_type = "MULTI_LAYER_IMAGE" if name == "OPEN_EXR_MULTILAYER" else "IMAGE"
+    settings.file_format = name
+
+
+EXR_TYPES = np.dtype("<u4"), np.dtype("<f2"), np.dtype("<f4")
+
+
+def read_exr(path):
+    """{channel: (H, W)} of an uncompressed scan line file as Blender writes it. Blender shows Python only the colour
+    of a file with several passes."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    at, head = 8, {}
+    if struct.unpack_from("<iI", raw) not in ((20000630, 2), (20000630, 0x402)):
+        raise ValueError("not a plain scan line EXR")
+
+    def word(at):
+        end = raw.index(b"\0", at)
+        return raw[at:end].decode(), end + 1
+    while raw[at]:
+        name, at = word(at)
+        _, at = word(at)
+        n, = struct.unpack_from("<i", raw, at)
+        head[name] = at + 4
+        at += 4 + n
+    if raw[head["compression"]] != 0:
+        raise ValueError("compressed EXR")
+    x0, y0, x1, y1 = struct.unpack_from("<4i", raw, head["dataWindow"])
+    W, H, c, line = x1 - x0 + 1, y1 - y0 + 1, head["channels"], []
+    while raw[c]:
+        name, c = word(c)
+        line.append((name, EXR_TYPES[struct.unpack_from("<i", raw, c)[0]], (W,)))
+        c += 16
+    line = np.dtype([("", "<i4", (2,)), *line])
+    rows = np.frombuffer(raw, line, H, struct.unpack_from("<Q", raw, at + 1)[0])
+    return {n: rows[n].astype(np.float32) for n in line.names[1:]}
+
+
+def write_exr(path, planes):
+    """{channel: (H, W)} to a half float file with ZIP compression."""
+    names = sorted(planes)
+    H, W = planes[names[0]].shape
+    lines = np.stack([np.clip(planes[n], -65504, 65504).astype("<f2") for n in names], 1)
+    box = struct.pack("<4i", 0, 0, W - 1, H - 1)
+    chans = b"".join(n.encode() + b"\0" + struct.pack("<4i", 1, 0, 1, 1) for n in names) + b"\0"
+    head = struct.pack("<iI", 20000630, 2 | 0x400 * (max(map(len, names)) > 31))
+    for name, kind, v in (("channels", "chlist", chans), ("compression", "compression", b"\3"), ("dataWindow", "box2i", box),
+                          ("displayWindow", "box2i", box), ("lineOrder", "lineOrder", b"\0"), ("pixelAspectRatio", "float", struct.pack("<f", 1)),
+                          ("screenWindowCenter", "v2f", bytes(8)), ("screenWindowWidth", "float", struct.pack("<f", 1)),
+                          *[("BlenderMultiChannel", "string", b"Blender V2.55.1 and newer")] * ("R" not in planes)):
+        head += name.encode() + b"\0" + kind.encode() + b"\0" + struct.pack("<i", len(v)) + v
+    head += b"\0"
+
+    def pack(y):
+        raw = np.frombuffer(lines[y:y + 16].tobytes(), np.uint8)
+        t = np.concatenate([raw[0::2], raw[1::2]])
+        t[1:] = t[1:] - t[:-1] + np.uint8(128)
+        z = zlib.compress(t.tobytes(), 4)
+        z = z if len(z) < len(raw) else raw.tobytes()
+        return struct.pack("<2i", y, len(z)) + z
+    parts = list(POOL.map(pack, range(0, H, 16)))
+    start = np.cumsum([len(head) + 8 * len(parts), *map(len, parts)])[:-1]
+    with open(path, "wb") as f:
+        f.write(head + start.astype("<u8").tobytes() + b"".join(parts))
+
+
 class Renderer:
     def __init__(self, scene, args, seek=None):
         """seek(frame): sets the scene up for a frame, for animation driven by a script instead of keyframes"""
@@ -362,6 +430,8 @@ class Renderer:
         r.use_file_extension = True
         r.use_border = r.use_crop_to_border = False
         self.view = r.image_settings.file_format, r.image_settings.color_depth
+        self.exr = getattr(args, "exr", False)
+        self.mist = self.exr and bpy.context.view_layer.use_pass_mist        # travels as a fifth channel
         denoise_on_gpu(scene)
         self.W = r.resolution_x * r.resolution_percentage // 100
         self.H = r.resolution_y * r.resolution_percentage // 100
@@ -446,7 +516,21 @@ class Renderer:
     def _run(self, scene, colorspace=None, depth="16"):
         path = os.path.join(self.tmp, "r.exr")
         s = scene.render.image_settings
-        s.file_format, s.color_mode, s.color_depth = "OPEN_EXR", "RGBA", depth
+        if self.mist and scene is self.S:
+            file_format(s, "OPEN_EXR_MULTILAYER")
+            s.color_mode, s.color_depth, s.exr_codec = "RGBA", depth, "NONE"
+            if hasattr(s, "use_exr_interleave"):
+                s.use_exr_interleave = True
+            scene.render.filepath = path
+            bpy.ops.render.render(write_still=True, scene=scene.name)
+            planes = read_exr(path)
+            os.remove(path)
+            layer = bpy.context.view_layer.name + "."
+            at = {q: next(v for n, v in planes.items() if n.startswith(layer) and n.endswith(q))
+                  for q in (".Combined.R", ".Combined.G", ".Combined.B", ".Combined.A")}
+            return np.stack([*at.values(), next(v for n, v in planes.items() if n.startswith(layer + "Mist."))], 2)
+        file_format(s, "OPEN_EXR")
+        s.color_mode, s.color_depth = "RGBA", depth
         s.exr_codec = "NONE"
         scene.render.filepath = path
         bpy.ops.render.render(write_still=True, scene=scene.name)
@@ -606,7 +690,8 @@ class Renderer:
             px[:, :3] = 2. ** ramp[:, None]
             im.pixels.foreach_set(px.ravel())
             s = self.S.render.image_settings
-            s.file_format, s.color_mode, s.color_depth = "PNG", "RGB", "16"
+            file_format(s, "PNG")
+            s.color_mode, s.color_depth = "RGB", "16"
             im.save_render(path, scene=self.S)
             bpy.data.images.remove(im)
             im = bpy.data.images.load(path)
@@ -636,11 +721,19 @@ class Renderer:
         return img
 
     def save(self, img, path):
+        if self.exr:
+            layer = bpy.context.view_layer.name + "."
+            planes = {self.mist * (layer + "Combined.") + c: img[..., k] for k, c in enumerate("RGBA")}
+            if self.mist:
+                planes[layer + "Mist.Z"] = img[..., 4]
+            write_exr(path + ".part", planes)
+            return os.replace(path + ".part", path)
         img = self.dither(img)
         im = bpy.data.images.new("ft out", self.W, self.H, alpha=True, float_buffer=True)
         im.pixels.foreach_set(img[::-1].astype(np.float32).ravel())
         s = self.S.render.image_settings
-        s.file_format, s.color_mode, s.color_depth = "PNG", "RGBA" if (self.usual[0] if self.others else self.S.render.film_transparent) else "RGB", "8"
+        file_format(s, "PNG")
+        s.color_mode, s.color_depth = "RGBA" if (self.usual[0] if self.others else self.S.render.film_transparent) else "RGB", "8"
         im.save_render(path + ".part.png", scene=self.S)
         os.replace(path + ".part.png", path)             # an interrupted run never leaves half a frame behind
         bpy.data.images.remove(im)
@@ -885,9 +978,12 @@ def fringe(F, extra, limit=None):
 
     def grow(q):
         some, r = q
-        if look is not None:
-            some = some & (-lowest(-look, r) - lowest(look, r) > limit)
-        return lowest(1 - some.astype(np.float32), r) < .5
+        if look is None:
+            return lowest(1 - some.astype(np.float32), r) < .5
+        gap = -lowest(-look, r) - lowest(look, r)
+        # out of focus a thing is only faint at the far end of its reach, so more contrast is needed there
+        return ((lowest(1 - (some & (gap > limit)).astype(np.float32), max(min(2, r), math.ceil(r / 2))) < .5) |
+                (lowest(1 - (some & (gap > 2 * limit)).astype(np.float32), r) < .5))
     out = np.zeros(w.shape, bool)
     for z in POOL.map(grow, jobs):
         out |= z
@@ -967,6 +1063,10 @@ def combine(T, A, B, limit, places=None):
     look = tone(img).max(2)
     bright = -lowest(-look, 1)
     dirty |= fresh & T.edge & (bright > .99) & (bright - look > .25)
+    # and the wall next to something out of focus holds some of it
+    T.img = img
+    dirty |= fresh & fringe(T, -.5, limit * 1.5)
+    T.img = None
     if NATIVE and places is not None:
         outlines(img, T, A, B, limit, places)
     return img, hole | dirty, moved
@@ -1184,7 +1284,7 @@ class Job:
             json.dump(now, h, indent=1)
 
     def path(self, f):
-        return os.path.join(self.a.out, f"{f:04d}.png")
+        return os.path.join(self.a.out, f"{f:04d}.exr" if self.R.exr else f"{f:04d}.png")
 
     def exists(self, f):
         return os.path.exists(self.path(f))
@@ -1204,7 +1304,7 @@ class Job:
     def sort_out(self):
         """Look for specks before the first frame."""
         ends = sorted({self.start, (self.start + self.end) // 2, self.end - 1} & set(range(self.start, self.end)))
-        self.R.specks = specks(self.R, [q for f in ends for q in (f, f + 1)]) if NATIVE else []
+        self.R.specks = specks(self.R, [q for f in ends for q in (f, f + 1)]) if NATIVE and not self.R.mist else []
         if self.R.specks:
             print("framethrift: rendered on their own because they are many and small:", ", ".join(ob.name for ob in self.R.specks[:3]), "..." * (len(self.R.specks) > 3), flush=True)
             self.R.show("ground")
@@ -1294,13 +1394,16 @@ class Job:
             self.doubt(A)
             self.doubt(B)
         img, hole, moved = self.timed("visibility", self.combine, F, A, B)
-        F.img = img[..., :4]
+        F.img = img[..., :-1] if a.audit else img
         bad = cells(hole, .04) | cells(moved, .08) | clouds(F, R.W, R.H)
+        weak = cells(hole, .01) | cells(moved, .02)
         if a.audit:
             d = self.compare(F)
             if getattr(F, "lone", None) is not None:
                 d = self.timed("audit", settle, F.img, d, F.obj, F.lone, a.audit, a.threshold)
-            bad |= judge(d, img[..., 4], a.threshold * .6, self.enlarge)
+            bad |= judge(d, img[..., -1], a.threshold * .6, self.enlarge)
+            weak |= judge(d, img[..., -1], a.threshold * .3, self.enlarge)
+        bad |= weak & (spread(bad.astype(np.float32), 1) > 0)          # what is wrong here is often a little wrong next door
         return bad, float(opened(bad).mean())
 
     def compare(self, F):
@@ -1428,7 +1531,8 @@ class Job:
 
 def main(argv=None, seek=None):
     p = argparse.ArgumentParser(prog="framethrift", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--out", required=True, help="output folder (PNG frames and report.json)")
+    p.add_argument("--out", required=True, help="output folder (frames and report.json)")
+    p.add_argument("--exr", action="store_true", help="write linear half float EXR instead of PNG, with the mist pass if the view layer has it")
     p.add_argument("--start", type=int)
     p.add_argument("--end", type=int)
     p.add_argument("--stride", type=int, default=12, help="longest distance between key frames (default 12)")
