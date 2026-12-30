@@ -9,6 +9,23 @@
 #define API
 #endif
 typedef struct { float c[4], b[3]; } V;
+// A large triangle covers little of its box: solve for the ends of a row. Never too narrow, the test per pixel stays exact.
+// With spots in a pixel the row is a band ya..yb, wider by m on both sides.
+static inline int ends(float A, const float *sx, const float *sy, float ya, float yb, int x0, int x1, float m, int *a, int *b) {
+    *a = x0; *b = x1;
+    if (x1 - x0 <= 8) return 1;
+    float r = 1 / A, bx = (sy[2] - sy[0]) * r, by = -(sx[2] - sx[0]) * r, cx = -(sy[1] - sy[0]) * r, cy = (sx[1] - sx[0]) * r;
+    float dx[3] = {-bx - cx, bx, cx}, dy[3] = {-by - cy, by, cy}, lo = (float)x0, hi = (float)x1;
+    float c1 = -sx[0] * bx - sy[0] * by, c2 = -sx[0] * cx - sy[0] * cy, c[3] = {1 - c1 - c2, c1, c2};
+    for (int k = 0; k < 3; k++) {
+        if (fabsf(dx[k]) < 1e-7f) continue;
+        float top = c[k] + fmaxf(dy[k] * ya, dy[k] * yb), big = fabsf(sx[0] * dx[k]) + fabsf(dy[k]) * (fabsf(sy[0]) + fabsf(yb)) + 1;
+        float s = (-1e-5f - top) / dx[k], e = 2 + m + 4e-6f * big / fabsf(dx[k]);        // e: rounding
+        if (dx[k] > 0) lo = fmaxf(lo, s - e); else hi = fminf(hi, s + e);
+    }
+    *a = (int)lo; *b = (int)hi;
+    return hi >= lo;
+}
 static void one(const V *p, int64_t id, int flat, int W, int H, float *z, int64_t *ib, float *ub, float *vb) {
     float iw[3], sx[3], sy[3];
     for (int k = 0; k < 3; k++) { iw[k] = 1 / p[k].c[3]; sx[k] = (p[k].c[0] * iw[k] * .5f + .5f) * W - .5f; sy[k] = (.5f - p[k].c[1] * iw[k] * .5f) * H - .5f; }
@@ -17,12 +34,15 @@ static void one(const V *p, int64_t id, int flat, int W, int H, float *z, int64_
     if (x1 < x0 || y1 < y0) return;
     float A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (fabsf(A) < 1e-12f) return;
     float r = 1 / A;
-    for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+    for (int y = y0; y <= y1; y++) {
+        int a, b; if (!ends(A, sx, sy, y, y, x0, x1, 0, &a, &b)) continue;
+        for (int x = a; x <= b; x++) {
         float l1 = ((x - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (y - sy[0])) * r, l2 = ((sx[1] - sx[0]) * (y - sy[0]) - (x - sx[0]) * (sy[1] - sy[0])) * r, l0 = 1 - l1 - l2;
         if (l0 < -1e-5f || l1 < -1e-5f || l2 < -1e-5f) continue;
         l0 *= iw[0]; l1 *= iw[1]; l2 *= iw[2]; float d = 1 / (l0 + l1 + l2); int64_t i = (int64_t)y * W + x;
         float far = flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d;     // without perspective w says nothing about distance
-        if (far < z[i]) { z[i] = far; ib[i] = id; ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
+        if (far < z[i] || (far == z[i] && id < ib[i])) { z[i] = far; ib[i] = id; ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
+        }
     }
 }
 typedef struct {
@@ -38,7 +58,9 @@ static void draw(const V *p, int64_t id, int flat, const Grid *g) {
     int x0 = (int)ceilf(fmaxf(mx - 2, 0)), x1 = (int)floorf(fminf(Mx + 2, g->W - 1)), y0 = (int)ceilf(fmaxf(my - 2, g->y0)), y1 = (int)floorf(fminf(My + 2, g->y1 - 1));
     float A = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]); if (x1 < x0 || y1 < y0 || fabsf(A) < 1e-12f) return;
     float r = 1 / A, ax = (sy[2] - sy[0]) * r, ay = -(sx[2] - sx[0]) * r, bx = -(sy[1] - sy[0]) * r, by = (sx[1] - sx[0]) * r;
-    for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
+    for (int y = y0; y <= y1; y++) {
+        int a, b; if (!ends(A, sx, sy, y - 2.f, y + 2.f, x0, x1, 2, &a, &b)) continue;
+        for (int x = a; x <= b; x++) {
         int64_t k = g->rank[(int64_t)y * g->W + x]; if (k < 0) continue;
         for (int s = 0; s < g->n; s++) {
             float dx = x + g->spot[2 * s] - sx[0], dy = y + g->spot[2 * s + 1] - sy[0], l1 = dx * ax + dy * ay, l2 = dx * bx + dy * by, l0 = 1 - l1 - l2;
@@ -47,11 +69,12 @@ static void draw(const V *p, int64_t id, int flat, const Grid *g) {
             float far = flat ? l0 * p[0].c[2] + l1 * p[1].c[2] + l2 * p[2].c[2] : d;
             if (far < g->z[i]) { g->z[i] = far; g->ib[i] = id; g->ub[i] = (l0 * p[0].b[0] + l1 * p[1].b[0] + l2 * p[2].b[0]) * d; g->vb[i] = (l0 * p[0].b[1] + l1 * p[1].b[1] + l2 * p[2].b[1]) * d; }
         }
+        }
     }
 }
-static void all(const float *tri, int64_t n, const float *M, const Grid *g_) {
+static void some(const float *tri, int64_t t0, int64_t t1, const float *M, const Grid *g_) {
     int flat = M[12] == 0 && M[13] == 0 && M[14] == 0;
-    for (int64_t t = 0; t < n; t++) {
+    for (int64_t t = t0; t < t1; t++) {
         V p[3]; int l = 1, R = 1, u = 1, o = 1, f = 1, in = 0; float d[3];
         for (int k = 0; k < 3; k++) {
             const float *q = tri + t * 9 + k * 3; float *c = p[k].c;
@@ -69,18 +92,65 @@ static void all(const float *tri, int64_t n, const float *M, const Grid *g_) {
         for (int k = 1; k + 1 < m; k++) { V h[3] = {g[0], g[k], g[k + 1]}; draw(h, t, flat, g_); }
     }
 }
-API void raster(const float *tri, int64_t n, const float *M, int W, int H, int64_t *ib, float *ub, float *vb) {
-    float *z = malloc(sizeof(float) * W * H);
-    for (int64_t i = 0; i < (int64_t)W * H; i++) { z[i] = INFINITY; ib[i] = -1; ub[i] = vb[i] = 0; }
+// Triangles t0..t1 on top of what the buffers hold already. Every thread has its own buffers, join() puts them together;
+// of two triangles at the same distance the first one wins, so the order of the work makes no difference.
+API void part(const float *tri, int64_t t0, int64_t t1, const float *M, int W, int H, float *z, int64_t *ib, float *ub, float *vb) {
     Grid g = {.W = W, .H = H, .y1 = H, .z = z, .ib = ib, .ub = ub, .vb = vb};
-    all(tri, n, M, &g);
-    free(z);
+    some(tri, t0, t1, M, &g);
 }
+API void join(int64_t from, int64_t to, const float *z2, const int64_t *i2, const float *u2, const float *v2, float *z, int64_t *ib, float *ub, float *vb) {
+    for (int64_t i = from; i < to; i++) if (i2[i] >= 0 && (z2[i] < z[i] || (z2[i] == z[i] && i2[i] < ib[i]))) { z[i] = z2[i]; ib[i] = i2[i]; ub[i] = u2[i]; vb[i] = v2[i]; }
+}
+
+// World-space corners t0..t1 of a mesh: m is 3x4
+API void soup(const float *co, const int32_t *ix, int64_t t0, int64_t t1, const float *m, float *out) {
+    for (int64_t t = t0 * 3; t < t1 * 3; t++) {
+        const float *q = co + (int64_t)ix[t] * 3;
+        for (int c = 0; c < 3; c++) out[t * 3 + c] = q[0] * m[c * 4] + q[1] * m[c * 4 + 1] + q[2] * m[c * 4 + 2] + m[c * 4 + 3];
+    }
+}
+
+// Object, distance and normal behind the pixels of rows y0..y1
+API void locate(const int64_t *id, const float *u, const float *v, const int32_t *owner, const float *tri, const float *row, int W, int y0, int y1,
+                int32_t *obj, float *w, float *nor) {
+    for (int64_t i = (int64_t)y0 * W; i < (int64_t)y1 * W; i++) {
+        float *n = nor + i * 3;
+        if (id[i] < 0) { obj[i] = -1; w[i] = INFINITY; n[0] = n[1] = n[2] = 0; continue; }
+        const float *q = tri + id[i] * 9; float a = u[i], b = v[i], e = 1 - a - b, d = row[3], s[3], t[3];
+        obj[i] = owner[id[i]];
+        for (int c = 0; c < 3; c++) { d += (a * q[c] + b * q[3 + c] + e * q[6 + c]) * row[c]; s[c] = q[3 + c] - q[c]; t[c] = q[6 + c] - q[c]; }
+        w[i] = d;
+        n[0] = s[1] * t[2] - s[2] * t[1]; n[1] = s[2] * t[0] - s[0] * t[2]; n[2] = s[0] * t[1] - s[1] * t[0];
+        float l = 1 / (sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-30f);
+        for (int c = 0; c < 3; c++) n[c] *= l;
+    }
+}
+
+// Pixels on an outline, rows y0..y1: two objects mix there, or two layers or sides of one object
+static int apart(const int32_t *obj, const float *w, const float *n, int64_t a, int64_t b) {
+    return obj[a] != obj[b] || fabsf(w[a] - w[b]) > .05f * fabsf(w[a]) || (obj[a] >= 0 && n[a * 3] * n[b * 3] + n[a * 3 + 1] * n[b * 3 + 1] + n[a * 3 + 2] * n[b * 3 + 2] < .8f);
+}
+API void outline(const int32_t *obj, const float *w, const float *n, int W, int H, int y0, int y1, uint8_t *mix) {
+    for (int y = y0; y < y1; y++) for (int x = 0; x < W; x++) {
+        int64_t i = (int64_t)y * W + x;
+        mix[i] = (y > 0 && apart(obj, w, n, i, i - W)) || (y + 1 < H && apart(obj, w, n, i + W, i)) || (x > 0 && apart(obj, w, n, i, i - 1)) || (x + 1 < W && apart(obj, w, n, i + 1, i));
+    }
+}
+
 // The same for several spots inside some of the pixels, in rows y0..y1. z must come filled with INFINITY, ib with -1.
 API void spots(const float *tri, int64_t n, const float *M, int W, int H, int y0, int y1, const int32_t *rank, const float *spot, int count,
                float *z, int64_t *ib, float *ub, float *vb) {
     Grid g = {W, H, y0, y1, count, rank, spot, z, ub, vb, ib};
-    all(tri, n, M, &g);
+    some(tri, 0, n, M, &g);
+}
+
+// See tone() in framethrift.py
+API void tone(const float *c, int64_t n, int C, float gain, float top, float *out) {
+    for (int64_t k = 0; k < n; k++) for (int j = 0; j < 3; j++) {
+        float x = c[k * C + j] * gain;
+        x = x > 0 ? x < top ? x : top : 0;
+        out[k * 3 + j] = x > 1 ? 1 + .5f * logf(x) : sqrtf(x);
+    }
 }
 
 // Catmull-Rom lookup, clamped to the range of the four nearest pixels

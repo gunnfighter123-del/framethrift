@@ -105,7 +105,7 @@ class Core(unittest.TestCase):
         far = [[-9, -9, -5], [9, -9, -5], [0, 20, -5]]
         close = [[-.5, -.5, -1], [.5, -.5, -1], [0, .5, -1]]
         floor = [[-50, -1, 10], [50, -1, 10], [0, -1, -90]]           # starts behind the camera
-        i, u, v = ft.raster(np.array([far, close, floor], np.float32), M, 64, 64)
+        _, i, u, v = ft.raster(np.array([far, close, floor], np.float32), M, 64, 64)
         self.assertEqual((i[32, 32], i[2, 32]), (1, 0))
         self.assertEqual(i[63, 2], 2)
         p = np.array(floor)
@@ -120,7 +120,7 @@ class Core(unittest.TestCase):
         M[2, 3] = -100.1 / 99.9
         near, far = ([[-1, -1, z], [1, -1, z], [0, 1, z]] for z in (-2, -9))
         for order, want in (((near, far), 0), ((far, near), 1)):
-            i, u, v = ft.raster(np.array(order, np.float32), M, 32, 32)
+            _, i, u, v = ft.raster(np.array(order, np.float32), M, 32, 32)
             self.assertEqual(i[20, 16], want)
         d = ft.distance(M)
         self.assertAlmostEqual(float(np.array([0, 0, -9, 1]) @ d), 8.9, places=4)
@@ -140,7 +140,7 @@ class Core(unittest.TestCase):
             F = object.__new__(ft.Frame)
             F.M, F.geo = (P @ V).astype(np.float32), object.__new__(ft.Geometry)
             F.geo.tri, F.geo.table = np.array(tri, np.float32), table
-            F.id, F.u, F.v = ft.raster(F.geo.tri, F.M, W, H)
+            _, F.id, F.u, F.v = ft.raster(F.geo.tri, F.M, W, H)
             F.locate()
             F.img, F.look = np.random.default_rng(4).random((H, W, 4), np.float32), None
             return F

@@ -46,16 +46,22 @@ def load_native():
     lib = library("core")
     if lib:
         p, i, n = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64
-        lib.raster.argtypes = [p, n, p, i, i, p, p, p]
         lib.sample.argtypes = [p, i, i, i, p, p, n, p]
         lib.blur.argtypes = [p, i, i, i, i, p]
         try:
             lib.pull.argtypes = [p] * 13 + [i, i, i, i, i, p, p]
             lib.spots.argtypes = [p, n, p, i, i, i, i, p, p, i, p, p, p, p]
             lib.rim.argtypes = [p, n, i] + [p] * 15 + [i, i, i, p, p]
+            lib.part.argtypes = [p, n, n, p, i, i, p, p, p, p]
+            lib.join.argtypes = [n, n] + [p] * 8
+            lib.soup.argtypes = [p, p, n, n, p, p]
+            lib.locate.argtypes = [p] * 6 + [i, i, i, p, p, p]
+            lib.tone.argtypes = [p, n, i, ctypes.c_float, ctypes.c_float, p]
+            lib.outline.argtypes = [p, p, p, i, i, i, i, p]
         except AttributeError:
             return None
-        lib.raster.restype = lib.sample.restype = lib.blur.restype = lib.pull.restype = lib.rim.restype = lib.spots.restype = None
+        lib.part.restype = lib.join.restype = lib.soup.restype = lib.locate.restype = lib.outline.restype = lib.tone.restype = None
+        lib.sample.restype = lib.blur.restype = lib.pull.restype = lib.rim.restype = lib.spots.restype = None
     return lib
 
 
@@ -83,8 +89,18 @@ def untone(t):
 
 def tone(c):
     """Perceptual-ish space in which errors are measured: a square root that turns into a logarithm above white."""
+    if NATIVE:
+        c = np.ascontiguousarray(c, np.float32)
+        out = np.empty((*c.shape[:-1], 3), np.float32)
+        NATIVE.tone(c.ctypes.data, out.size // 3, c.shape[-1], VIEW[0], VIEW[1], out.ctypes.data)
+        return out
     x = np.clip(c[..., :3] * VIEW[0], 0, VIEW[1])
     return np.where(x > 1, 1 + .5 * np.log(np.maximum(x, 1)), np.sqrt(x)).astype(np.float32)
+
+
+def peak(x):
+    """The brightest of three channels."""
+    return np.maximum(np.maximum(x[..., 0], x[..., 1]), x[..., 2])
 
 
 def distance(M):
@@ -223,19 +239,26 @@ class Geometry:
                     me.calc_loop_triangles()
                     ix = np.empty(len(me.loop_triangles) * 3, np.int32)
                     me.loop_triangles.foreach_get("vertices", ix)
-                    cache[src] = co.reshape(-1, 3)[ix]
+                    cache[src] = co, ix
                 ob.to_mesh_clear()
-            soup = cache[src]
-            if soup is None:
+            if cache[src] is None:
                 continue
-            m = np.array(inst.matrix_world, np.float32)
-            parts.append((soup @ m[:3, :3].T + m[:3, 3]).astype(np.float32))
-            n = len(soup) // 3
+            n = len(cache[src][1]) // 3
+            parts.append((*cache[src], np.array(inst.matrix_world, np.float32, order="C"), start, n))      # Blender keeps columns together
             self.table[key] = (start, n)
             if any(clear(q.material) for q in ob.material_slots):
                 self.clear.append((start, n))
             start += n
-        self.tri = np.concatenate(parts).reshape(-1, 3, 3) if parts else np.zeros((0, 3, 3), np.float32)
+        self.tri = np.empty((start, 3, 3), np.float32)
+
+        def place(job):
+            co, ix, m, s, n, a, b = job
+            out = self.tri[s:s + n]
+            if NATIVE:
+                NATIVE.soup(co.ctypes.data, ix.ctypes.data, a, b, m.ctypes.data, out.ctypes.data)
+            else:
+                out[a:b] = (co.reshape(-1, 3)[ix[a * 3:b * 3]] @ m[:3, :3].T + m[:3, 3]).reshape(-1, 3, 3)
+        list(POOL.map(place, [(*q, a, min(a + 200000, q[4])) for q in parts for a in range(0, q[4], 200000)]))
 
     def remap(self, other):
         """Per triangle of self: index of the same triangle in other, or -1."""
@@ -247,10 +270,11 @@ class Geometry:
         return out
 
     def owner(self):
-        out = np.zeros(len(self.tri), np.int32)
-        for i, (s, n) in enumerate(self.table.values()):
-            out[s:s + n] = i
-        return out
+        if getattr(self, "own", None) is None:
+            self.own = np.zeros(len(self.tri), np.int32)
+            for i, (s, n) in enumerate(self.table.values()):
+                self.own[s:s + n] = i
+        return self.own
 
 
 def specks(R, frames):
@@ -317,11 +341,32 @@ def strips(on):
     return x[first], y[first], x2[first], y[last] + 1
 
 
-def raster(tri, M, W, H):
+def raster(tri, M, W, H, runs=None, under=None):
+    """Triangle and place in it behind every pixel, and the depth. Only the triangles of runs (start, count), if given,
+    on top of an earlier result."""
     tri, M = np.ascontiguousarray(tri, np.float32), np.ascontiguousarray(M, np.float32)
-    i, u, v = np.empty((H, W), np.int64), np.empty((H, W), np.float32), np.empty((H, W), np.float32)
-    NATIVE.raster(tri.ctypes.data, len(tri), M.ctypes.data, W, H, i.ctypes.data, u.ctypes.data, v.ctypes.data)
-    return i, u, v
+    runs = [(0, len(tri))] if runs is None else runs
+    step = max(20000, sum(n for _, n in runs) // (4 * POOL._max_workers) + 1)
+    jobs = [(a, min(a + step, s + n)) for s, n in runs for a in range(s, s + n, step)]
+
+    def blank():
+        return np.full((H, W), np.inf, np.float32), np.full((H, W), -1, np.int64), np.zeros((H, W), np.float32), np.zeros((H, W), np.float32)
+    at = lambda q: [x.ctypes.data for x in q]
+    done = tuple(x.copy() for x in under) if under else blank()
+    free, mine = [done], [done]
+
+    def work(job):
+        try:
+            q = free.pop()
+        except IndexError:
+            q = blank()
+            mine.append(q)
+        NATIVE.part(tri.ctypes.data, *job, M.ctypes.data, W, H, *at(q))
+        free.append(q)
+    list(POOL.map(work, jobs))
+    for q in mine[1:]:
+        each(lambda y: NATIVE.join(y.start * W, y.stop * W, *at(q), *at(done)), H)
+    return done
 
 
 def denoise_on_gpu(S):
@@ -547,7 +592,7 @@ class Renderer:
     def visibility(self, geo):
         """(triangle index or -1, barycentrics) per pixel."""
         if NATIVE:
-            return raster(geo.tri, self.camera(), self.W, self.H)
+            return raster(geo.tri, self.camera(), self.W, self.H)[1:]
         n = len(geo.tri)
         me = sheet(geo.tri, 3)
         d = np.zeros((n, 3, 3), np.float32)
@@ -748,31 +793,51 @@ class Frame:
         R.seek(f)
         R.exposure()                           # again, for scripts that bring their own seek
         self.f, self.geo, self.M = f, Geometry(), R.camera()
-        self.id, self.u, self.v = R.visibility(self.geo)
-        self.locate()
         self.through = None                    # the same frame without the things one can look through
-        if NATIVE and self.geo.clear and any((self.hit & (self.id >= a) & (self.id < a + n)).any() for a, n in self.geo.clear):
-            tri = self.geo.tri.copy()
-            for a, n in self.geo.clear:
-                tri[a:a + n] = 0                   # no area, nothing to see
-            t = self.through = copy.copy(self)
-            t.id, t.u, t.v = raster(tri, self.M, R.W, R.H)
-            t.locate()
-            t.behind = t.id != self.id
+        if NATIVE:
+            solid, s = [], 0
+            for a, n in [*self.geo.clear, (len(self.geo.tri), 0)]:
+                solid.append((s, a - s))
+                s = a + n
+            back = raster(self.geo.tri, self.M, R.W, R.H, solid)
+            _, self.id, self.u, self.v = raster(self.geo.tri, self.M, R.W, R.H, self.geo.clear, back) if self.geo.clear else back
+            self.locate()
+            if self.geo.clear:
+                behind = back[1] != self.id
+                if behind.any():
+                    t = self.through = copy.copy(self)
+                    _, t.id, t.u, t.v = back
+                    t.locate()
+                    t.behind = behind
+        else:
+            self.id, self.u, self.v = R.visibility(self.geo)
+            self.locate()
         self.img = self.look = None      # look: the image with the doubt of the audit as an extra channel
+
+    @property
+    def bary(self):
+        u, v = self.u[self.hit], self.v[self.hit]
+        return np.stack([u, v, 1 - u - v], 1)
 
     def locate(self):
         """Object and distance behind every pixel."""
-        self.hit = self.id >= 0
+        self.hit, self.keys = self.id >= 0, list(self.geo.table)
+        if NATIVE:
+            H, W = self.id.shape
+            own, tri, row = self.geo.owner(), np.ascontiguousarray(self.geo.tri, np.float32), np.ascontiguousarray(distance(self.M), np.float32)
+            self.obj, self.w, self.nor = np.empty((H, W), np.int32), np.empty((H, W), np.float32), np.empty((H, W, 3), np.float32)
+            self.mix = np.empty((H, W), bool)
+            each(lambda y: NATIVE.locate(*(q.ctypes.data for q in (self.id, self.u, self.v, own, tri, row)), W, y.start, y.stop,
+                                         self.obj.ctypes.data, self.w.ctypes.data, self.nor.ctypes.data), H)
+            each(lambda y: NATIVE.outline(self.obj.ctypes.data, self.w.ctypes.data, self.nor.ctypes.data, W, H, y.start, y.stop, self.mix.ctypes.data), H)
+            return
         i = self.id[self.hit]
-        self.bary = np.stack([self.u[self.hit], self.v[self.hit], 1 - self.u[self.hit] - self.v[self.hit]], 1)
         self.obj = np.full(self.id.shape, -1, np.int32)
         self.obj[self.hit] = self.geo.owner()[i]
         p = np.einsum("nk,nkc->nc", self.bary, self.geo.tri[i])
         self.w = np.full(self.id.shape, np.inf, np.float32)
         row = distance(self.M)
         self.w[self.hit] = p @ row[:3] + row[3]
-        self.keys = list(self.geo.table)
         # pixels on an outline: two objects mix there, or two layers or sides of one object
         tri = self.geo.tri[i]
         n = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
@@ -974,7 +1039,7 @@ def fringe(F, extra, limit=None):
         last = r
         if some.any():
             jobs.append((some, r))
-    look = None if limit is None else tone(F.img).max(2)
+    look = None if limit is None else peak(tone(F.img))
 
     def grow(q):
         some, r = q
@@ -1020,10 +1085,10 @@ def combine(T, A, B, limit, places=None):
             K.through.img, K.through.look = K.img, K.look
         (ca2, oa2), (cb2, ob2) = pull(T.through, A.through), pull(T.through, B.through)
         (oa2, _), (ob2, _) = unstained(T.through, A.through, oa2, limit), unstained(T.through, B.through, ob2, limit)
-        apart = lambda a, b: box_blur(np.abs(tone(a) - tone(b)).max(2), 2)
+        apart = lambda a, b: box_blur(peak(np.abs(tone(a) - tone(b))), 2)
         other = T.through.behind & oa2 & ob2 & (~(oa & ob) | (apart(ca2, cb2) < apart(ca, cb)))
         # A highlight on the glass itself looks like disagreement too. Where one would be lost, look again.
-        high = lambda x: spread(tone(x).max(2), 3)
+        high = lambda x: spread(peak(tone(x)), 3)
         lost = other & (np.maximum(high(ca) - high(ca2), high(cb) - high(cb2)) > limit * 2.4)
         ca, cb = (np.where(other[..., None], x2, x) for x, x2 in ((ca, ca2), (cb, cb2)))
         oa, ob, dirty = oa | other, ob | other, dirty & ~other
@@ -1060,7 +1125,7 @@ def combine(T, A, B, limit, places=None):
     for _ in range(2):
         mend(img, todo, T.obj)
     # the other way round: a pixel that something burnt out covers only partly is already white, not the wall's colour
-    look = tone(img).max(2)
+    look = peak(tone(img))
     bright = -lowest(-look, 1)
     dirty |= fresh & T.edge & (bright > .99) & (bright - look > .25)
     # and the wall next to something out of focus holds some of it
@@ -1078,7 +1143,7 @@ def shrink(x, div):
 
 
 def size(d):
-    return np.abs(d).max(2)
+    return peak(np.abs(d))
 
 
 def spread(x, r):
@@ -1095,7 +1160,7 @@ def spread(x, r):
 def beyond(a, b):
     """How far a leaves the range that b covers in the 3x3 pixels around: subpixel shifts of an edge do not count."""
     over = [np.maximum(a[..., c] - spread(b[..., c], 1), -spread(-b[..., c], 1) - a[..., c]) for c in range(3)]
-    return np.maximum(np.max(over, 0), 0)
+    return np.maximum(np.maximum(over[0], over[1]), np.maximum(over[2], 0))
 
 
 def cells(mask, share):
@@ -1130,7 +1195,7 @@ def settle(img, d, obj, lone, k, limit):
     W, (h, w), rad = lone.shape[1], d.shape[:2], max(2, 64 // k)
     at = np.ix_(np.minimum(np.arange(h) * k + k // 2, lone.shape[0] - 1), np.minimum(np.arange(w) * k + k // 2, W - 1))
     o, l, d = obj[at], lone[at], d.copy()
-    fine = np.abs(d).max(2) < limit * 2.4                      # an outline or a stray bright sample says nothing about light
+    fine = peak(np.abs(d)) < limit * 2.4                      # an outline or a stray bright sample says nothing about light
     flat = img.reshape(-1, img.shape[2])
     names, count = np.unique(o[l], return_counts=True)
     for name in names[count >= 1024 // k ** 2]:
@@ -1335,7 +1400,20 @@ class Job:
         print(f"framethrift: frame {f} {how}, {100 * share:.1f}% path traced", flush=True)
 
     def frame(self, f):
-        return self.timed("visibility", Frame, self.R, f)
+        def look():
+            F = Frame(self.R, f)
+            self.focus(F)
+            return F
+        return self.timed("visibility", look)
+
+    def focus(self, K):
+        """How far every pixel is out of focus."""
+        if getattr(K, "soft", None) is None:
+            self.R.seek(K.f)
+            K.coc = self.R.defocus(K.w).astype(np.float32)
+            K.soft = box_blur((K.coc > .5).astype(np.float32), 1) > 0
+            if K.through:
+                K.through.coc = self.R.defocus(K.through.w).astype(np.float32)
 
     def key(self, f, F=None, kind="key"):
         F = F or self.frame(f)
@@ -1344,6 +1422,8 @@ class Job:
         F.img = self.timed(kind, self.R.full)
         self.full_times.append(time.time() - t)
         self.t_full = min(self.full_times)
+        if self.a.audit and self.rest <= 0:
+            self.doubt(F)                      # now, while the scene stands at this frame: on a graphics card setting it up again costs more
         self.out(F, "full", 1.)
         return F
 
@@ -1378,12 +1458,7 @@ class Job:
     def combine(self, F, A, B):
         c = self.R.S.cycles
         for K in (A, B, F):
-            if getattr(K, "soft", None) is None:
-                self.R.seek(K.f)
-                K.coc = self.R.defocus(K.w).astype(np.float32)
-                K.soft = box_blur((K.coc > .5).astype(np.float32), 1) > 0
-                if K.through:
-                    K.through.coc = self.R.defocus(K.through.w).astype(np.float32)
+            self.focus(K)
         self.R.seek(F.f)
         return combine(F, A, B, self.a.threshold, spots(c.pixel_filter_type, c.filter_width))
 
