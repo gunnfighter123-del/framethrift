@@ -1122,12 +1122,11 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
     mixes in a pixel count as turned when they have moved against each other, see k_gather."""
     thin = thin or max(1, E.W // 240)
     F, W, H, moves = film.all, E.W // thin, E.H // thin, bool(film.table)
-    V, seen = E.allot(1, len(film.poses[F[0]][0]) * 3 if moves else 0, size=(W, H)), []
+    V, seen = E.allot(1, 0, size=(W, H)), []
     for f in F:
         if moves:
             E.pose(film.poses[f][0])
-        E.record(V, 0, film.cams[f])
-        t, x = E.spots(V, 0)
+        t, x = E.glimpse(V, 0, film.cams[f])
         other, mix = (q.numpy() for q in E.mixed(V, 0))
         x = np.where(t[..., None] < 0, film.cams[f]["eye"] + x * 1e6, x)
         mixed = mix[..., 0] > 0
@@ -1148,24 +1147,40 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
         z, r, u = np.maximum(x @ np.asarray(c["forward"]), 1e-5), np.asarray(c["right"]), np.asarray(c["up"])
         return np.stack([x @ r / (r @ r) / z * E.W / 2, -(x @ u) / (u @ u) / z * E.H / 2], 1)
 
-    def turns(p, q):
+    def ready(p):
+        """What turns(p, q) needs of frame p whatever q is: worked out once."""
         t, x, t2, x2, blur, rest = seen[p]
-        out = np.zeros(len(t))
+        go, m = np.nonzero(t % 2 == 1)[0], np.nonzero(blur > 0)[0]
+        k = np.searchsorted(use, t[go] // 2) if len(use) else go
+        two = []
+        for t, x in ((t[m], x[m]), (t2[m], x2[m])):
+            g = np.nonzero(t % 2 == 1)[0]
+            i = np.searchsorted(use, t[g] // 2) if len(use) else g
+            two.append((x, g, i, at[p][1][i] if len(g) else None, pixel(F[p], x)))
+        return len(seen[p][0]), rest, go, k, at[p][0][k] if len(go) else None, m, two, .05 * blur[m] + .25
+    known, moved = {}, {}
+
+    def shift(p, q):                                           # as in gathered(); the same both ways
+        if (p, q) not in moved:
+            d = at[p][2] - at[q][2]
+            moved[p, q] = moved[q, p] = min(float(np.median(np.linalg.norm(d - x, axis=1))) for x in ([0.] if not lamps else [0., lamps[F[p]] - lamps[F[q]]])) / (E.size * 33)
+        return moved[p, q]
+
+    def turns(p, q):
+        if p not in known:
+            known[p] = ready(p)
+        n, rest, go, k, normal, m, two, wide = known[p]
+        out = np.zeros(n)
         if len(use):
-            moved = at[p][2] - at[q][2]
-            moved = min(float(np.median(np.linalg.norm(moved - x, axis=1))) for x in ([0.] if not lamps else [0., lamps[F[p]] - lamps[F[q]]])) / (E.size * 33)     # as in gathered()
-            go = t % 2 == 1
-            k = np.searchsorted(use, t[go] // 2)
-            out[go] = np.arccos(np.clip(np.abs((at[p][0][k] * at[q][0][k]).sum(1)), 0, 1)) + moved
-        m = np.nonzero(blur > 0)[0]
+            out[go] = np.arccos(np.clip(np.abs((normal * at[q][0][k]).sum(1)), 0, 1)) + shift(p, q)
         if len(m) and p != q:
-            def step(t, x):
-                y, go = x.copy(), t % 2 == 1
-                if go.any():
-                    k = np.searchsorted(use, t[go] // 2)
-                    y[go] += at[q][1][k] - at[p][1][k]
-                return pixel(F[q], y) - pixel(F[p], x)
-            out[m] = np.hypot(out[m], np.linalg.norm(step(t[m], x[m]) - step(t2[m], x2[m]), axis=1) / (.05 * blur[m] + .25) * pose)
+            step = []
+            for x, g, i, was, here in two:
+                if len(g):
+                    x = x.copy()
+                    x[g] += at[q][1][i] - was
+                step.append(pixel(F[q], x) - here)
+            out[m] = np.hypot(out[m], np.linalg.norm(step[0] - step[1], axis=1) / wide * pose)
         return out, rest
     return turns
 
@@ -1173,11 +1188,15 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
 def drawn_frames(F, turns, a, target):
     """Which frames Cycles renders for gather(), and with how many samples: rarely where nobody moves, every one where somebody turns.
     turns: see restless(), None if nothing moves. target: samples every frame of the film should have, its own and those lent to it."""
+    quick, dark = {}, {}                                       # what is asked again and again for the same two frames
+
     def fast(p, q):                                            # what nineteen of twenty pixels stay below
         if not turns:
             return 0.
-        t, rest = turns(p, q)
-        return float(np.percentile(np.concatenate([t, np.zeros(rest)]), 95))
+        if (p, q) not in quick:
+            t, rest = turns(p, q)
+            quick[p, q] = float(np.percentile(np.concatenate([t, np.zeros(rest)]), 95))
+        return quick[p, q]
 
     def need(p):                                               # the noise left is the mean over the pixels: one that gets no help needs all its samples itself
         near = [q for q in i if abs(p - q) <= a.reach]
@@ -1190,8 +1209,15 @@ def drawn_frames(F, turns, a, target):
         return float((np.sum(1 / got) if len(t) else 0) + rest / len(near)) / (len(t) + rest)
 
     def lost(p, i):                                            # share of the picture nobody can lend samples to: a blink is small, but looked at
-        t = np.min([turns(p, q)[0] for q in i if abs(p - q) <= a.reach], axis=0)
-        return float((t > a.blink).sum()) / (len(t) + turns(p, p)[1])
+        bits = None
+        for q in i:
+            if abs(p - q) <= a.reach:
+                if (p, q) not in dark:
+                    t, rest = turns(p, q)
+                    dark[p, q] = np.packbits(t > a.blink), len(t) + rest      # a bit per pixel: q cannot help it
+                now, size = dark[p, q]
+                bits = now if bits is None else bits & now
+        return float(np.unpackbits(bits).sum()) / size
 
     def walk(every):
         i = [0]

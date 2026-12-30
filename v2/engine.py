@@ -486,6 +486,21 @@ def k_spot(s: Scene, V: Views, i: wp.int32, W: wp.int32, H: wp.int32, tri: wp.ar
         away[y, x] = h.p
 
 
+@wp.kernel
+def k_glimpse(s: Scene, c: Cam, W: wp.int32, H: wp.int32, obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32, ndim=2), tri: wp.array(dtype=wp.int32, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2)):
+    """k_view and k_spot with one ray for both."""
+    y, x = wp.tid()
+    h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
+    obj[y, x] = h.obj
+    z[y, x] = FAR
+    tri[y, x] = -2
+    away[y, x] = h.d
+    if h.obj >= 0:
+        z[y, x] = wp.dot(h.p - c.eye, c.forward)
+        tri[y, x] = h.tri * 2 + h.moves
+        away[y, x] = h.p
+
+
 @wp.func
 def half(a: wp.vec3h) -> wp.vec3:
     return wp.vec3(float(a[0]), float(a[1]), float(a[2]))
@@ -1444,6 +1459,15 @@ class Engine:
         wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, z(wp.vec2), z(wp.vec3), at], device=self.d)
         tri = tri.numpy()
         return np.where(V.obj[i].numpy() < 0, -2, tri), at.numpy()
+
+    def glimpse(self, V, i, cam):
+        """record() and spots() in one, for a picture nobody will take light from: its corner points, edges and freshness are not kept."""
+        H, W = V.obj.shape[1:]
+        c = self.cam(cam)
+        tri, at = wp.zeros((H, W), dtype=wp.int32, device=self.d), wp.zeros((H, W), dtype=wp.vec3, device=self.d)
+        wp.launch(k_glimpse, (H, W), [self.S, c, W, H, V.obj[i], V.z[i], tri, at], device=self.d)
+        wp.copy(V.cam, wp.array([c], dtype=Cam, device=self.d), i, 0, 1)
+        return tri.numpy(), at.numpy()
 
     def gathered(self, V, i, frames, raw, pose=.05, trust=.5, expect=(), lamps={}):
         """The frame posed now, put together from the raw samples of `frames`: number of a recorded picture -> its samples. raw: number -> its picture, albedo
