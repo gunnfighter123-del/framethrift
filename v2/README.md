@@ -247,6 +247,23 @@ Tried without gain: every frame with 2 samples, gathered over up to 49 frames al
 | Gathered with albedo and normal, then denoised | 32.41 | 3.16 |
 | Plain Cycles, 7 samples (about the same time by the card's line .53 + .135 s a sample, estimate) | 32.91 | 3.81 |
 
+## Frames that lend their samples: `--method gather`
+
+Cycles renders some frames as the file asks for them, lens and all, with few samples and no denoiser. Every frame of the film is put together from the raw samples of the rendered frames up to `--reach` away, found by triangle and place on it, and denoised once. No views, no lens rays. Which frames are rendered, and with how many samples, follows from how far the surfaces in the picture turn. `--samples` is what a frame has in the end, most of it lent. Where a light or a material changes, nothing is lent and every frame is rendered.
+
+Five shots of the ferry film's third part, 480x270, 25 frames, cloud CPU, one run each, against 128 samples. "Gather" is `--samples` at three times the film's own setting, `--every 4`. The times are not equal, so read both columns.
+
+| Shot | Cycles dB / s | V2 dB / s | Gather dB / s | Samples Cycles renders per frame: Cycles, gather |
+|---|---|---|---|---|
+| 52 | 37.84 / 192 | 38.63 / 235 | 39.47 / 107 | 10, 6.3 |
+| 53 | 38.89 / 37 | 41.27 / 30 | 42.07 / 31 | 4, 5.2 |
+| 35 | 37.43 / 355 | 38.66 / 215 | 38.25 / 166 | 18, 7.7 |
+| 38, a turning wheel | 37.30 / 87 | 34.76 / 247 | 35.74 / 88 | 18, 7.7 |
+| 41, changing lights | 36.19 / 138 | 37.18 / 119 | 43.06 / 210, nothing lent | 2, 48 |
+
+Shot 41 is no win of the method: it got 48 samples where the others got 2.
+Flicker is higher than with V2 in shots 52, 53 and 35 (1.02, 1.21, 1.91 against .90, 1.00, 1.48) and lower than with Cycles.
+
 ## Not handled
 
 Volumes, displacement, things that are half see-through and move over a background (their background is painted on them; steam the other way round). A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
