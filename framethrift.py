@@ -18,7 +18,7 @@ import bpy
 import numpy as np
 from mathutils import Vector
 
-VERSION = "1.3.1"
+VERSION = "1.4.0"
 CELL = 8            # what is judged as a whole, pixels
 FINE = 4            # granularity of the mask, pixels
 PAD = 4                         # extra border path traced around a repair: hides the seam and feeds the denoiser

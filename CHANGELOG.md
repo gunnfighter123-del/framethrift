@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.4.0 (2026-12-30)
+
+- Finding out what is visible costs much less. The triangles are drawn by all threads, once instead of twice, and large ones no longer test every pixel of their box. In a film shot with 1.5 million triangles at 1920x1080 this step went from 2.6 s to 0.09 s per frame. It runs on the CPU, so it matters most next to a fast GPU: there it could take so long that framethrift gave up and rendered every frame in full. Not yet timed on a GPU.
+- Repairs are cut out more tightly, with a smaller margin, and the neighbours of a wrong spot are checked more strictly instead. Four of our test scenes (still room, glass, hair, mirror) take 8 to 15 % less time than with 1.3.1. The hair scene gained 0.3 dB, the glass scene lost 0.2 dB, the other two stayed the same (one run each, CPU).
+- The shot that 1.3.1 had made slower got back half of it: 120 s, after 128 s with 1.3.1 and 110 s with 1.3.0.
+- New: `--exr` writes linear half float EXR files. If the mist pass is on, it is in the file too, for fog added afterwards.
+- Fixed: the blurred outer rim of a thing in front could come out ragged while the focus is being pulled.
+- The scene is set up less often. That helps when a script builds every frame.
+- With few samples framethrift gains little on a CPU: a 1920x1080 shot with 16 samples ran at 1.3x, because denoising and checking cost the same however few pixels are traced.
+- Three more tests.
+
 ## 1.3.1 (2026-12-29)
 
 - Fixed: a thing that came near the camera quickly could leave a faint frame of its own edge on the wall behind it, above all while the focus was being pulled.

@@ -12,7 +12,7 @@ checks its own work, and path traces only the parts that failed the check.
 blender -b scene.blend -P framethrift.py -- --out frames/
 ```
 
-There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.3.1.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames (or [EXR](#options)) plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
+There is nothing to install besides Blender. If you prefer buttons, use the [add-on](addon/README.md) ([download](https://github.com/gunnfighter123-del/framethrift/raw/main/download/framethrift-1.4.0.zip)). It has been tried on Linux only so far, not on Windows or macOS. The output is PNG frames (or [EXR](#options)) plus `report.json`, which lists how much of each frame was really rendered and estimates the speedup, so you do not need a second render to see whether it pays off.
 
 ## Results
 
@@ -158,7 +158,7 @@ python -m unittest discover tests        # needs pip install bpy; about six minu
 
 ## The compiled part
 
-`native/core.c` holds the per-pixel loops, in about 200 lines of C. The folder also holds binaries for Windows and Linux (x64) and macOS (x64, arm64), so you do not need a compiler. `native/build.sh` rebuilds all of them with `pip install ziglang`. If the binary cannot be loaded, or with `FRAMETHRIFT_NATIVE=0`, numpy and Cycles do the same work, only slower. The macOS binaries have never been run.
+`native/core.c` holds the per-pixel loops, in about 300 lines of C. The folder also holds binaries for Windows and Linux (x64) and macOS (x64, arm64), so you do not need a compiler. `native/build.sh` rebuilds all of them with `pip install ziglang`. If the binary cannot be loaded, or with `FRAMETHRIFT_NATIVE=0`, numpy and Cycles do the same work, only slower. The macOS binaries have never been run.
 
 ## Reproduce the numbers
 

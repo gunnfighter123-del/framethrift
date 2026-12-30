@@ -9,7 +9,10 @@ static float dotrow(const float *m, float x, float y, float z, float w) { return
 API void moment(const float *a, const float *b, float s, int64_t n, const float *M, int W, int H, int64_t *id, float *u, float *v) {
     float *tri = malloc(sizeof(float) * 9 * (n ? n : 1));
     for (int64_t i = 0; i < n * 9; i++) tri[i] = a[i] + s * (b[i] - a[i]);
-    raster(tri, n, M, W, H, id, u, v);
+    float *z = malloc(sizeof(float) * W * H);
+    for (int64_t i = 0; i < (int64_t)W * H; i++) { z[i] = INFINITY; id[i] = -1; u[i] = v[i] = 0; }
+    part(tri, 0, n, M, W, H, z, id, u, v);
+    free(z);
     free(tri);
 }
 
