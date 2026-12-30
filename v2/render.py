@@ -98,7 +98,7 @@ class Clock(dict):
 HAIR = 1 << 20               # objects numbered from here on are made of strands
 
 
-def ribbons(ob, m, eye, most=20000, points=7, short=.01):
+def ribbons(ob, m, eye, most=30000, points=16, short=.01):
     """The strands of a hair object as ribbons that face the camera: (n, 3, 3), or None for fluff too short to be worth it, which
     stays in the picture as if painted on the skin. Of very many strands some are left out and the rest made wider."""
     d = ob.data
@@ -140,8 +140,15 @@ class Bound:
         p, self.back = np.unique(tri.reshape(-1, 3), axis=0, return_inverse=True)
         tree = BVHTree.FromPolygons(base.tolist(), self.corners.tolist())
         self.face = np.array([tree.find_nearest(q)[2] for q in p.tolist()])
+        self.back = self.back.ravel()
+        self.one = np.empty(len(p), np.int64)                  # one corner of every vertex
+        self.one[self.back] = np.arange(len(self.back))
+        self.at = self.place(base, tri)
+
+    def place(self, base, tri):
+        """Where the vertices are, seen from the faces they are tied to."""
         a, M = self.frames(base)
-        self.at = np.linalg.solve(M, (p - a)[..., None])
+        return np.linalg.solve(M, (tri.reshape(-1, 3)[self.one] - a)[..., None])
 
     def frames(self, base):
         a, b, c = (base[self.corners[self.face, k]].astype(np.float64) for k in range(3))
@@ -149,9 +156,42 @@ class Bound:
         n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20) ** .5
         return a, np.stack([b - a, c - a, n], -1) + np.eye(3) * 1e-12
 
-    def posed(self, base):
-        a, M = self.frames(base)
-        return (a + (M @ self.at)[..., 0]).astype(np.float32)[self.back.ravel()].reshape(-1, 3, 3)
+    def posed(self, base, at=None):
+        a, b, c = (base[self.corners[self.face, k]] for k in range(3))
+        b, c, at = b - a, c - a, (self.at if at is None else at).astype(np.float32)
+        n = np.stack([b[:, 1] * c[:, 2] - b[:, 2] * c[:, 1], b[:, 2] * c[:, 0] - b[:, 0] * c[:, 2], b[:, 0] * c[:, 1] - b[:, 1] * c[:, 0]], 1)
+        n /= np.maximum(np.einsum("ij,ij->i", n, n), 1e-20)[:, None] ** .25
+        return (a + b * at[:, 0] + c * at[:, 1] + n * at[:, 2])[self.back].astype(np.float32).reshape(-1, 3, 3)
+
+
+class Between:
+    """A mesh that a script bends and modifiers subdivide, for the frames between two that were read: the mesh underneath is read,
+    the fine one follows it, and what is left over changes evenly from one read frame to the next. Asking Blender for it means
+    subdividing it again."""
+
+    def __init__(self, base, corners, tri, bases, tris):
+        self.tie, self.at = Bound(base, corners, tri), {}
+        for f in tris:
+            self.at[f] = self.tie.place(bases[f], tris[f]).astype(np.float32)
+        self.bases, self.read = bases, sorted(self.at)
+
+    def posed(self, base, f):
+        """None outside the frames that were read."""
+        i = int(np.searchsorted(self.read, f))
+        if not 0 < i < len(self.read):
+            return None
+        p, q = self.read[i - 1], self.read[i]
+        w = (f - p) / (q - p)
+        return self.tie.posed(base, self.at[p] * (1 - w) + self.at[q] * w)
+
+    def error(self, tris, eye):
+        """Largest distance from the truth over distance from the camera, each read frame made out of its two neighbours."""
+        worst = 0.
+        for p, f, q in list(zip(self.read, self.read[1:], self.read[2:]))[::3]:
+            w = (f - p) / (q - p)
+            got = self.tie.posed(self.bases[f], self.at[p] * (1 - w) + self.at[q] * w)
+            worst = max(worst, float(np.percentile(np.linalg.norm(got - tris[f], axis=2) / np.linalg.norm(tris[f] - eye[f], axis=2), 99.9)))
+        return worst
 
 
 class Film:
@@ -171,7 +211,7 @@ class Film:
                     self.heard_lit.add(i.original.name_full)
         self.seek(frames[0])
         self.first = first = ft.Geometry()
-        self.bound, self.under, self.begin, self.visible = {}, {}, {}, set()
+        self.bound, self.under, self.begin, self.visible, self.bent, self.formula = {}, {}, {}, set(), {}, {}
         for ob in S.objects:
             if ob.type == "MESH" and any(q.type in ("BEVEL", "BOOLEAN", "DECIMATE", "WELD", "MASK", "REMESH", "NODES") for q in ob.modifiers) and len(ob.data.polygons):
                 self.under[ob.name_full] = self.base(ob, np.array(ob.evaluated_get(dg).matrix_world, np.float32))
@@ -187,8 +227,28 @@ class Film:
         """Reads the frames left out so far. True if there were any."""
         left = [f for f in self.all if f not in self.cams]
         if left:
+            self.follow_formula()
             self.look_at(left)
         return bool(left)
+
+    def follow_formula(self):
+        """Objects whose frames in between can be worked out instead of read."""
+        eye = {f: c["eye"] for f, c in self.cams.items()}
+        pixel = max(float(np.linalg.norm(c["right"])) for c in self.cams.values()) * 2 / self.S.render.resolution_x
+        for key, bases in self.bent.items():
+            tris = {f: q for f, q in ((f, self.there[f].get(key)) for f in bases) if q is not None}
+            if self.blur or len(tris) < 4 or len({len(b) for b in bases.values()}) > 1:
+                continue
+            f = min(tris)
+            ob = self.S.objects[key[0]]
+            ob.data.calc_loop_triangles()
+            ix = np.empty(len(ob.data.loop_triangles) * 3, np.int32)
+            ob.data.loop_triangles.foreach_get("vertices", ix)
+            b = Between(bases[f], ix, tris[f], bases, tris)
+            e = b.error(tris, eye) / pixel / 4                 # checked over twice the distance: a quarter is left at the real one
+            print(f"framethrift V2: {key[0]} between two frames read is off by {e:.3f} pixels", flush=True)
+            if e < .25:
+                self.formula[key] = b
 
     def look_at(self, frames):
         S, r, first, there, shut, state = self.S, self.S.render, self.first, self.there, self.shut, self.state
@@ -200,6 +260,7 @@ class Film:
         for f in frames:
             self.seek(f)
             self.cams[f] = self.camera()
+            self.now = f
             there[f] = self.away(self.cams[f])
             for n in self.heard_lit:
                 state.setdefault(n, {})[f] = self.look(n)
@@ -237,7 +298,7 @@ class Film:
         for f, (p, _) in self.poses.items():                   # one copy in memory, not two
             there[f] = {k: p[at[i]:at[i + 1]] for i, k in enumerate(self.table) if there[f].get(k) is not None} | {k: None for k in there[f] if there[f][k] is None}
         # the search tree is built once and then only stretched: build it with every object unfolded, not shrunk to a point
-        wide = lambda t: float(np.ptp(t.reshape(-1, 3), axis=0).sum())
+        wide = lambda t: float(np.ptp(t.reshape(-1, 3)[::len(t) // 5000 + 1], axis=0).sum())
         best = {k: max([base[k]] + [q[k] for q in list(there.values())[::4] if q.get(k) is not None], key=wide) if k in self.extra or any(k in q and (q[k] is None or wide(q[k]) == 0) for q in there.values()) else base[k] for k in base}
         self.spread = (np.concatenate(list(best.values())), self.move_ids) if self.table else None
         self.open = {f: ([c for c, _ in v], [put(q) for _, q in v] if self.table else None) for f, v in shut.items()}
@@ -386,13 +447,19 @@ class Film:
                     self.bare.add(key)
                     continue
                 self.hair.add(key)
-                if cam and not self.inside(self.box(tri), cam):   # the box Blender keeps for hair may be an old one
+                if cam and not self.inside(self.box(tri[::15]), cam):   # the box Blender keeps for hair may be an old one
                     if key in first.table:
                         out[key] = None
                         here.add(key)
                     continue
                 self.place(key, tri, out, here)
                 continue
+            bends = cam and ob.type == "MESH" and ob.modifiers and not inst.is_instance and ob.name_full in self.S.objects
+            if bends and key in self.formula:
+                got = self.formula[key].posed(self.base(ob.original, m), self.now)
+                if got is not None:
+                    self.place(key, got, out, here)
+                    continue
             me = ob.data if ob.type == "MESH" else ob.to_mesh()
             if me is None or not len(me.polygons):
                 if ob.type != "MESH":
@@ -413,6 +480,8 @@ class Film:
             co = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)
             tri = co[ix].reshape(-1, 3, 3)
             got = self.tied(key, ob, m, tri)
+            if bends and len(tri) > 5000 and key[0] in self.follow:
+                self.bent.setdefault(key, {})[self.now] = self.base(ob.original, m)
             self.place(key, tri if got is None else got, out, here)
         for key in first.table.keys() - here - self.extra:
             s, n = first.table[key]

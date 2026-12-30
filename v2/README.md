@@ -158,11 +158,16 @@ Fog is added after rendering, so there is no volume. V2 could not do this scene 
 | Hair as ribbons facing the camera; the scarf, whose bevel makes another number of faces every frame, tied to its base mesh | 35.12 dB | |
 | Steam stays painted on what is behind it; pixels far out of focus share lens rays | 36.64 | 34.78 dB |
 | Views a little wider than the frame, for the lamp just outside whose blur reaches in | 36.78 | 36.38 |
+| Hair with 16 points a strand instead of 7, and half as many again of them | 37.58 | 36.56 |
 | Plain Cycles, samples from V2's own cost estimate (26 and 25) | **37.54** | **37.40** |
 | Flicker, V2 / Cycles | 1.18 / 2.15 | 1.14 / 2.22 |
 
-So V2 is .8 and 1.0 dB behind and flickers about half as much. This is no speed result: on a CPU the ray part is slow and the price is an estimate.
+So V2 is level on clip 9 and .8 dB behind on clip 4, and flickers about half as much. This is no speed result: on a CPU the ray part is slow and the price is an estimate.
 On the card this film takes 8.75 s a frame as it is (framethrift 1.3.1: 11.8 s, it found nothing to keep). `bench/tour9.json` measures V2 there.
+Meshes that a script bends and modifiers subdivide are read in every third frame. In between, the fine mesh follows the one underneath,
+and what is left over is mixed from the two frames read; every shot checks this on itself and falls back to reading (expected error here at most .08 pixels
+at 480x270, a quarter of what was measured over twice the distance). Reading 49 frames of clip 9: 91 s before the hair box, search tree and formula were made faster, 69 s after; about
+.67 s a frame of what is left is the film's own script. Same picture to .001 dB.
 Objects no frame shows are left out (1.94 to 1.02 million triangles), and the scene is read in 46 s instead of 62 s, same picture to the last digit.
 The hospital shots did not change by more than .15 dB (ses 38.79, uc 34.50, masa 36.31).
 
