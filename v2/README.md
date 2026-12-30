@@ -219,6 +219,10 @@ picks the better one in four of the five.
 `near` no longer borrows a colour from more than 12 pixels away in space (lips for the inside of a mouth), and of answers that only know an edge those close in time
 count more. Clip 9 at 480x270 with all of it: 37.28 dB (plain Cycles, 26 samples: 37.54), clip 4: 36.99 (37.40).
 
+Moving surfaces take their light from the views in which they faced the same way (`alike`), not just from those next in time: ferry clip 9 +.10, clip 4 +.07, ses +.19,
+masa +.22, uc -.25 dB (cloud, small). With views far apart in time it matters more: 35.67 to 38.29 dB on one frame at 1920x1080. A point is no longer read from what stands
+in front of it in the same plane (the lip before the inside of an open mouth): 30.94 to 35.55 dB on one talking frame.
+
 Tried without gain: 4 to 8 lens rays first and 16 only where neighbours cannot help (1920x1080, a sixteenth of the picture, against 192 rays).
 24 to 37 % fewer rays, but 49.5 to 51.2 dB instead of 56.5. The first tries were 43 dB: pixels whose few rays missed a lamp got no more of them and pulled the mean down.
 

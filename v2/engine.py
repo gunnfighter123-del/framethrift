@@ -60,6 +60,8 @@ class Near:
     n: wp.int32
     before: wp.int32
     now: wp.float32
+    pose: wp.float32       # 0: mixed by time; else by how little the surface has turned since, this many radians being as good as none
+    away: wp.array(dtype=wp.float32)       # how far people as a whole have moved since each of these views, in radians
 
 
 @wp.struct
@@ -180,6 +182,10 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
                 q = c.eye + direction(c, (float(xi) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(yi) + 0.5) / float(H) * 2.0) * V.z[k, yi, xi]
                 if wp.abs(wp.dot(q - p, n)) > slack:
                     continue
+                if h.obj < HAIR:                                   # what stands in front, on the line of sight, can lie in that plane too
+                    lean = wp.max(wp.abs(wp.dot(wp.normalize(n), wp.normalize(p - c.eye))), 0.2)
+                    if wp.length(q - p) > 3.0 * s[2] * 2.0 * wp.length(c.right) / (float(W) * lean):
+                        continue
             w = (wp.abs(1.0 - float(i) - fx) + 1e-4) * (wp.abs(1.0 - float(j) - fy) + 1e-4)
             if V.ok[k, yi, xi] == wp.uint8(2):
                 clean += 1
@@ -319,8 +325,37 @@ def side(V: Views, o: Near, first: wp.int32, last: wp.int32, h: Hit, sharp: wp.i
 
 
 @wp.func
+def alike(V: Views, o: Near, h: Hit, sharp: wp.int32) -> wp.vec4:
+    """The light a spot had in all views near this frame, those first in which its surface faced the same way. People move, stop and turn
+    back: of two views as far away in time one can be the pose of now and the other nothing like it."""
+    g = wp.vec3(0.0)
+    s = float(0.0)
+    for i in range(o.n):
+        k = o.view[i]
+        q = lookup(V, k, h, sharp)
+        if q[3] <= 0.0:
+            continue
+        turn = 0.0
+        if h.moves == 1:
+            a = V.moving[k, h.tri * 3]
+            b = V.moving[k, h.tri * 3 + 1]
+            e = V.moving[k, h.tri * 3 + 2]
+            turn = wp.acos(wp.clamp(wp.abs(wp.dot(wp.normalize(wp.cross(b - a, e - a)), h.n)), 0.0, 1.0)) + o.away[i]
+        w = q[3] / ((o.pose + turn) * (o.pose + turn) * wp.sqrt(wp.max(wp.abs(o.time[i] - o.now), 1.0)))
+        g += wp.vec3(q[0], q[1], q[2]) * w
+        s += w
+    if s <= 0.0:
+        return wp.vec4(0.0)
+    return wp.vec4(g[0] / s, g[1] / s, g[2] / s, 1.0)
+
+
+@wp.func
 def light(V: Views, o: Near, h: Hit, sharp: wp.int32) -> wp.vec4:
     """The light a spot had before and after this frame, mixed by how far away in time each was rendered."""
+    if o.pose > 0.0 and h.moves == 1:                              # what stands still keeps its place in time: its light may change
+        z = alike(V, o, h, sharp)
+        if z[3] > 0.0:
+            return z
     a = side(V, o, 0, o.before, h, sharp)
     if a.w > 0.9 and a.time >= o.now - 0.001:                      # this very frame was rendered
         return wp.vec4(a.rgb[0], a.rgb[1], a.rgb[2], 1.0)
@@ -954,6 +989,8 @@ class Engine:
     # Warp builds trees on the card unless told otherwise: fast to build, slow to trace, and here one tree serves the whole shot
     tree = dict(bvh_constructor=os.environ.get("FT2_TREE") or "sah")
     sides = 5              # views asked before and after a frame
+    alike = float(os.environ.get("FT2_ALIKE", .02))      # .02: mix the views by pose instead of time, see alike()
+    size = .03             # people moved by this much (scene units) count like a surface turned by one radian
 
     def __init__(self, W, H, filter_width=1.5, device=None):
         self.d = wp.get_device(device) if device else (wp.get_device("cuda:0") if wp.is_cuda_available() else wp.get_device("cpu"))
@@ -1044,7 +1081,7 @@ class Engine:
         wp.launch(k_need, q.shape, [self.S, self.cam(cam), V, i, j, self.W, self.H, gain, q], device=self.d)
         return q.numpy()
 
-    def near(self, times, now):
+    def near(self, times, now, V=None):
         """times: the frame each view was made for, in the order they are stored."""
         i = np.arange(len(times))
         t = np.asarray(times, float)
@@ -1053,14 +1090,19 @@ class Engine:
         v = np.concatenate([a, b]).astype(np.int32)
         o = Near()
         o.view, o.time = wp.array(v, dtype=wp.int32, device=self.d), wp.array(t[v].astype(np.float32), dtype=wp.float32, device=self.d)
-        o.n, o.before, o.now = len(v), len(a), float(now)
+        o.n, o.before, o.now, o.pose = len(v), len(a), float(now), self.alike
+        far = np.zeros(max(len(v), 1), np.float32)
+        if self.alike and V is not None and self.S.has_move:
+            p = wp.clone(self.m1.points[::97]).numpy()
+            far[:len(v)] = [np.median(np.linalg.norm(wp.clone(V.moving[int(k)][::97]).numpy() - p, axis=1)) / self.size for k in v]
+        o.away = wp.array(far, dtype=wp.float32, device=self.d)
         return o
 
     def guess(self, V, cam, times, now):
         """The view other views would give at this camera, without storing it."""
         H, W = V.obj.shape[1:]
         q = wp.zeros((H, W), dtype=wp.vec4, device=self.d)
-        wp.launch(k_fill, (H, W), [self.S, self.cam(cam), V, self.near(times, now), W, H, q], device=self.d)
+        wp.launch(k_fill, (H, W), [self.S, self.cam(cam), V, self.near(times, now, V), W, H, q], device=self.d)
         return q
 
     def patch(self, V, k, cam, pieces, soft=16):
@@ -1128,7 +1170,7 @@ class Engine:
         first `first` that find nothing there. 0, or a shutter: every one is a ray through the scene."""
         W, H, d = self.W, self.H, self.d
         c = self.cam(cam)
-        a = [self.S, c, V, self.near(times, now), W, H]
+        a = [self.S, c, V, self.near(times, now, V), W, H]
         self.tiles.zero_()
         many = 0 if shutter else many
         if many:
