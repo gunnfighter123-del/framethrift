@@ -177,13 +177,27 @@ So V2 loses here by 2.3 dB and 14 % more time. The small cloud test did not fore
 (its price is 17.9 samples a frame, the limit is 10). 153 of the 341 s are lens rays: 94 % of the pixels are out of focus.
 Memory was nearly used up (26 MB free), which may have cost time; frames now wait on disk (cloud, 25 frames: peak 3.8 to 2.7 GB, same picture to the last digit).
 
-On the card this film takes 8.75 s a frame as it is (framethrift 1.3.1: 11.8 s, it found nothing to keep). `bench/tour10.json` measures V2 there.
+On the card this film takes 8.75 s a frame as it is (framethrift 1.3.1: 11.8 s, it found nothing to keep). `bench/tour11.json` measures V2 there.
 Meshes that a script bends and modifiers subdivide are read in every third frame. In between, the fine mesh follows the one underneath,
 and what is left over is mixed from the two frames read; every shot checks this on itself and falls back to reading (expected error here at most .08 pixels
 at 480x270, a quarter of what was measured over twice the distance). Reading 49 frames of clip 9: 91 s before the hair box, search tree and formula were made faster, 69 s after; about
 .67 s a frame of what is left is the film's own script. Same picture to .001 dB.
 Objects no frame shows are left out (1.94 to 1.02 million triangles), and the scene is read in 46 s instead of 62 s, same picture to the last digit.
 The hospital shots did not change by more than .15 dB (ses 38.79, uc 34.50, masa 36.31).
+
+What the 2.3 dB are (cloud, 1920x1080, one frame half way between two views, against two independent references of 64 samples, their noise taken out):
+
+| | dB | Seconds for `frame` (one CPU thread) |
+|---|---|---|
+| V2 as measured on the card | 42.26 | 74 |
+| Ribbons follow the smooth curve Cycles draws, 24 points where the strands bend | 42.35 | 61-72 |
+| The same, lens rays looked up in the frame's own sharp picture (`--many 64`, now the default) | 42.14 | 21.5 |
+| Hair in a picture of its own (`--apart`), 40 points, 60000 strands, no lookup | 42.56 | 60 |
+| Plain Cycles, 25 samples | 44.25 | |
+
+Most of what is left: steam, which V2 stores as if painted on what is behind it; thin bright railings far out of focus; the rim of the hair.
+`--apart` takes a third more path tracing for .2 dB and stays off.
+`--exr DIR` writes linear frames with Blender's mist pass.
 
 Tried without gain: 4 to 8 lens rays first and 16 only where neighbours cannot help (1920x1080, a sixteenth of the picture, against 192 rays).
 24 to 37 % fewer rays, but 49.5 to 51.2 dB instead of 56.5. The first tries were 43 dB: pixels whose few rays missed a lamp got no more of them and pulled the mean down.
@@ -205,6 +219,6 @@ views and that they agree about is missed.
 ## Next
 
 0. Check the choice between V2 and plain Cycles on shots it has not seen, timed on the card.
-1. `v2/bench/tour8.json` (shots V2 has not seen) and `tour10.json` (the ferry) on the card.
+1. `v2/bench/tour8.json` (shots V2 has not seen) and `tour11.json` (the ferry) on the card.
 2. The nine hospital shots again with wider views and shared lens rays: their lamps are blurred as well.
 3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.

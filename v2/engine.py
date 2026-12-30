@@ -38,6 +38,8 @@ class Views:
     ok: wp.array(dtype=wp.uint8, ndim=3)       # 0 nothing known, 1 next to an edge, 2 clean
     cam: wp.array(dtype=Cam)
     moving: wp.array(dtype=wp.vec3, ndim=2)    # corner points of the moving triangles when the view was made
+    hair: wp.array(dtype=wp.vec4, ndim=3)      # strands alone: light times how much of the pixel they cover, and that share
+    apart: wp.int32                            # 1: strands are in there, and everything above was made without them
 
 
 @wp.struct
@@ -106,6 +108,19 @@ def trace(s: Scene, o: wp.vec3, d: wp.vec3) -> Hit:
 
 
 @wp.func
+def trace_bare(s: Scene, o: wp.vec3, d: wp.vec3) -> Hit:
+    """As if there were no strands."""
+    h = trace(s, o, d)
+    a = o
+    for i in range(200):
+        if h.obj < HAIR:
+            break
+        a = h.p + wp.normalize(d) * (1e-5 + 1e-5 * wp.length(h.p - o))
+        h = trace(s, a, d)
+    return h
+
+
+@wp.func
 def screen(c: Cam, p: wp.vec3) -> wp.vec3:
     """sx, sy, depth of a point (depth: distance along the viewing direction)."""
     q = p - c.eye
@@ -118,6 +133,8 @@ def screen(c: Cam, p: wp.vec3) -> wp.vec3:
 @wp.func
 def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
     """Radiance of the surface point h in view k; the fourth number is the trust in it."""
+    if V.apart == 1 and h.obj >= HAIR:
+        return strand(V, k, h)
     c = V.cam[k]
     H = V.rgb.shape[1]
     W = V.rgb.shape[2]
@@ -195,12 +212,43 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
 
 
 @wp.func
+def strand(V: Views, k: wp.int32, h: Hit) -> wp.vec4:
+    """Light of the strands around a point on one, without what shines through between them."""
+    c = V.cam[k]
+    H = V.hair.shape[1]
+    W = V.hair.shape[2]
+    p = h.p
+    if h.moves == 1:
+        p = V.moving[k, h.tri * 3] * h.u + V.moving[k, h.tri * 3 + 1] * h.v + V.moving[k, h.tri * 3 + 2] * (1.0 - h.u - h.v)
+    s = screen(c, p)
+    x = (s[0] * 0.5 + 0.5) * float(W) - 0.5
+    y = (0.5 - s[1] * 0.5) * float(H) - 0.5
+    if s[2] <= 0.0 or x < -0.5 or y < -0.5 or x > float(W) - 0.5 or y > float(H) - 0.5:
+        return wp.vec4(0.0)
+    x0 = int(wp.floor(x))
+    y0 = int(wp.floor(y))
+    fx = x - float(x0)
+    fy = y - float(y0)
+    t = wp.vec4(0.0)
+    for j in range(2):
+        for i in range(2):
+            t += V.hair[k, wp.clamp(y0 + j, 0, H - 1), wp.clamp(x0 + i, 0, W - 1)] * ((wp.abs(1.0 - float(i) - fx) + 1e-3) * (wp.abs(1.0 - float(j) - fy) + 1e-3))
+    if t[3] < 0.1:                                                 # hardly a strand there: ask further around
+        for j in range(-2, 4):
+            for i in range(-2, 4):
+                t += V.hair[k, wp.clamp(y0 + j, 0, H - 1), wp.clamp(x0 + i, 0, W - 1)] * (0.02 / (1.0 + float((i * 2 - 1) * (i * 2 - 1) + (j * 2 - 1) * (j * 2 - 1))))
+    if t[3] < 1e-5:
+        return wp.vec4(0.0)
+    return wp.vec4(t[0] / t[3], t[1] / t[3], t[2] / t[3], 1.0)
+
+
+@wp.func
 def near(V: Views, k: wp.int32, h: Hit) -> wp.vec4:
     """The closest point of the same object in view k, for a spot it did not quite see: rims of round things, mostly."""
     c = V.cam[k]
     H = V.rgb.shape[1]
     W = V.rgb.shape[2]
-    if h.obj < 0:
+    if h.obj < 0 or (V.apart == 1 and h.obj >= HAIR):
         return wp.vec4(0.0)
     p = h.p
     if h.moves == 1:
@@ -299,9 +347,14 @@ def tone(c: wp.vec3) -> wp.float32:
 
 
 @wp.kernel
-def k_view(s: Scene, c: Cam, W: wp.int32, H: wp.int32, obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32, ndim=2)):
+def k_view(s: Scene, c: Cam, bare: wp.int32, W: wp.int32, H: wp.int32, obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32, ndim=2)):
     y, x = wp.tid()
-    h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
+    d = direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0)
+    h = Hit()
+    if bare == 1:
+        h = trace_bare(s, c.eye, d)
+    else:
+        h = trace(s, c.eye, d)
     obj[y, x] = h.obj
     z[y, x] = FAR
     if h.obj >= 0:
@@ -396,6 +449,11 @@ def k_hard(obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32
             b = wp.min(x + 1, W - 1)
         if obj[a, b] != obj[y, x]:
             hard = 1
+    if hard == 0:                                                  # a strand is thinner than a pixel: the first rays only meet it here and there
+        for j in range(-3, 4):
+            for i in range(-3, 4):
+                if obj[wp.clamp(y + j, 0, H - 1), wp.clamp(x + i, 0, W - 1)] >= HAIR:
+                    hard = 1
     if x > 0 and x < W - 1 and wp.abs(inv[y, x - 1] + inv[y, x + 1] - 2.0 * q) > 0.01 * q:
         hard = 1
     if y > 0 and y < H - 1 and wp.abs(inv[y - 1, x] + inv[y + 1, x] - 2.0 * q) > 0.01 * q:
@@ -491,6 +549,258 @@ def k_put(todo: wp.array(dtype=wp.vec2i), acc: wp.array(dtype=wp.vec4, ndim=2), 
         out[y, x] = wp.vec4(a[0] / a[3], a[1] / a[3], a[2] / a[3], a[3] / w)
     else:
         out[y, x] = wp.vec4(0.0)
+
+
+# ---- lens rays looked up in the frame's own sharp picture -------------------------------------------------------------------------
+# Seen from the middle of the lens every pixel has one surface at depth z. In the space (x, y, 1/z) of that picture a ray through any other
+# point of the lens is a straight line too: x = p + s * (focus / z - 1). And in front of the surface of every pixel the space is known to be
+# empty, because the first ray went through it. So a lens ray that stays in front until it meets the surface has found the very thing the
+# search tree would have found, for a few reads. Only where it slips behind something is there no answer; those rays go to the scene.
+
+@wp.struct
+class Picture:
+    """What k_first saw, `rim` pixels wider than the frame on every side."""
+    rgb: wp.array(dtype=wp.vec4, ndim=2)
+    obj: wp.array(dtype=wp.int32, ndim=2)
+    inv: wp.array(dtype=wp.float32, ndim=2)
+    nrm: wp.array(dtype=wp.vec3, ndim=2)
+    top: wp.array(dtype=wp.float32, ndim=2)    # 1/z of the nearest thing a lens ray of this 8x8 tile can meet
+    rim: wp.int32
+
+
+@wp.struct
+class Found:
+    ok: wp.int32
+    inv: wp.float32
+    rgb: wp.vec4
+
+
+@wp.kernel
+def k_wide(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32, P: Picture, tiles: wp.array(dtype=wp.float32, ndim=2)):
+    """k_first for a picture with a rim."""
+    j, i = wp.tid()
+    y = j - P.rim
+    x = i - P.rim
+    h = trace(s, c.eye, direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
+    P.rgb[j, i] = light(V, o, h, 1)
+    P.obj[j, i] = h.obj
+    P.nrm[j, i] = h.n
+    q = 0.0
+    if h.obj >= 0:
+        q = 1.0 / wp.dot(h.p - c.eye, c.forward)
+    P.inv[j, i] = q
+    if x >= 0 and y >= 0 and x < W and y < H:
+        wp.atomic_max(tiles, y / 16, x / 16, c.coc * wp.abs(1.0 - c.focus * q))
+
+
+@wp.kernel
+def k_top(inv: wp.array(dtype=wp.float32, ndim=2), t: wp.array(dtype=wp.float32, ndim=2)):
+    j, i = wp.tid()
+    wp.atomic_max(t, j / 8, i / 8, inv[j, i])
+
+
+@wp.kernel
+def k_reach(t: wp.array(dtype=wp.float32, ndim=2), coc: wp.float32, focus: wp.float32, out: wp.array(dtype=wp.float32, ndim=2)):
+    """The nearest surface a ray that starts in this tile can meet. Something at 1/z = q reaches |focus * q - 1| * coc pixels far."""
+    y, x = wp.tid()
+    m = float(0.0)
+    for j in range(-8, 9):
+        for i in range(-8, 9):
+            a = y + j
+            b = x + i
+            if a >= 0 and b >= 0 and a < t.shape[0] and b < t.shape[1]:
+                gap = float(wp.max(wp.max(wp.abs(i), wp.abs(j)) - 1, 0)) * 8.0
+                if gap <= coc * wp.max(wp.abs(focus * t[a, b] - 1.0), 1.0):
+                    m = wp.max(m, t[a, b])
+    out[y, x] = m
+
+
+@wp.func
+def read(P: Picture, x: wp.float32, y: wp.float32, obj: wp.int32, q: wp.float32, whole: wp.int32) -> wp.vec4:
+    """The light of a surface between the pixels that show it. whole: nothing if not all four do."""
+    x0 = int(wp.floor(x - 0.5))
+    y0 = int(wp.floor(y - 0.5))
+    fx = x - 0.5 - float(x0)
+    fy = y - 0.5 - float(y0)
+    g = wp.vec4(0.0)
+    w = float(0.0)
+    for j in range(2):
+        for i in range(2):
+            a = wp.clamp(y0 + j, 0, P.obj.shape[0] - 1)
+            b = wp.clamp(x0 + i, 0, P.obj.shape[1] - 1)
+            if P.obj[a, b] != obj or wp.abs(P.inv[a, b] - q) > 0.03 * q:
+                if whole == 1:
+                    return wp.vec4(0.0, 0.0, 0.0, -1.0)
+                continue
+            if P.rgb[a, b][3] <= 0.0:
+                continue
+            k = (wp.abs(1.0 - float(i) - fx) + 1e-4) * (wp.abs(1.0 - float(j) - fy) + 1e-4)
+            g += wp.vec4(P.rgb[a, b][0], P.rgb[a, b][1], P.rgb[a, b][2], 1.0) * k
+            w += k
+    if w <= 0.0:
+        return wp.vec4(0.0)
+    return g / w
+
+
+@wp.func
+def look(P: Picture, c: Cam, x: wp.float32, y: wp.float32, sx: wp.float32, sy: wp.float32, top: wp.float32, sharp: wp.float32) -> Found:
+    """Follows one lens ray from near to far through the picture. x, y: where it would be if everything were in focus; sx, sy: pixels it is
+    off at infinity. sharp: below that many pixels of blur an edge is too fine for the picture, which has one ray per pixel."""
+    r = Found()
+    H = P.obj.shape[0]
+    W = P.obj.shape[1]
+    q0 = top * 1.0005 + 1e-6
+    n = int(wp.ceil(wp.sqrt(sx * sx + sy * sy) * c.focus * q0)) + 1      # steps of a pixel at most
+    step = q0 / float(n)
+    for k in range(1, n + 1):
+        q = wp.max(q0 - step, 0.0)
+        if k == n:
+            q = 0.0
+        i = int(wp.floor(x + sx * (c.focus * q - 1.0)))
+        j = int(wp.floor(y + sy * (c.focus * q - 1.0)))
+        if i < 0 or j < 0 or i >= W or j >= H:
+            return r
+        s = P.inv[j, i]
+        if s >= q:
+            if s > q0 + 0.03 * s:                                  # it went behind something here
+                return r
+            for m in range(4):                                     # settle where line and surface agree
+                X = x + sx * (c.focus * s - 1.0)
+                Y = y + sy * (c.focus * s - 1.0)
+                i = int(wp.floor(X))
+                j = int(wp.floor(Y))
+                if i < 0 or j < 0 or i >= W or j >= H:
+                    return r
+                t = P.inv[j, i]
+                if wp.abs(t - s) <= 0.004 * s:
+                    whole = 0
+                    if c.coc * wp.abs(1.0 - c.focus * t) < sharp:
+                        whole = 1
+                    r.rgb = read(P, X, Y, P.obj[j, i], t, whole)
+                    if r.rgb[3] >= 0.0:
+                        r.ok = 1
+                        r.inv = t
+                    return r
+                if wp.abs(t - s) > 0.05 * s:
+                    return r
+                s = t
+            return r
+        q0 = q
+    return r
+
+
+@wp.func
+def lens_sample(e4: wp.vec4, i: wp.int32, table: wp.array(dtype=wp.float32)) -> wp.vec4:
+    """Offset in the pixel, point of the lens (unit disk): an additive recurrence in four dimensions."""
+    q = float(i) + 0.5
+    l = disk(frac(e4[2] + q * 0.6287067210378087), frac(e4[3] + q * 0.5385972572236101))
+    return wp.vec4(table[int(frac(e4[0] + q * 0.8566748838545029) * 255.99)], table[int(frac(e4[1] + q * 0.7338918566271260) * 255.99)], l[0], l[1])
+
+
+@wp.kernel
+def k_look(c: Cam, W: wp.int32, P: Picture, todo: wp.array(dtype=wp.vec2i), start: wp.int32, many: wp.int32, rays: wp.int32, sharp: wp.float32, table: wp.array(dtype=wp.float32),
+           acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2), soft: wp.array(dtype=wp.float32, ndim=2), count: wp.array(dtype=wp.int32), lost: wp.array(dtype=wp.vec2i)):
+    """`many` lens samples of a pixel, all of them only looked up. Of the first `rays` those without an answer are written down for k_lost."""
+    tid = start + wp.tid()
+    t = todo[tid]
+    x = t[0]
+    y = t[1]
+    r = wp.rand_init(9781, y * W + x)
+    e4 = wp.vec4(wp.randf(r), wp.randf(r), wp.randf(r), wp.randf(r))
+    top = P.top[(y + P.rim) / 8, (x + P.rim) / 8]
+    a = wp.vec4(0.0)
+    m = wp.vec3(0.0)
+    b = float(1e6)
+    for i in range(many):
+        q = lens_sample(e4, i, table)
+        h = look(P, c, float(x + P.rim) + 0.5 + q[0], float(y + P.rim) + 0.5 + q[1], q[2] * c.coc, -q[3] * c.coc, top, sharp)
+        if h.ok == 1:
+            a += h.rgb
+            e = tone(wp.vec3(h.rgb[0], h.rgb[1], h.rgb[2]))
+            m += wp.vec3(e * h.rgb[3], e * e * h.rgb[3], 1.0)
+            b = wp.min(b, c.coc * wp.abs(1.0 - c.focus * h.inv))
+        elif i < rays:
+            lost[wp.atomic_add(count, 0, 1)] = wp.vec2i(tid, i)
+    acc[y, x] = a
+    var[y, x] = m
+    soft[y, x] = b
+
+
+@wp.kernel
+def k_lost(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32, todo: wp.array(dtype=wp.vec2i), lost: wp.array(dtype=wp.vec2i), table: wp.array(dtype=wp.float32),
+           acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2), soft: wp.array(dtype=wp.float32, ndim=2)):
+    """The lens samples the picture has no answer for: a ray through the scene, as in k_lens."""
+    z = lost[wp.tid()]
+    t = todo[z[0]]
+    x = t[0]
+    y = t[1]
+    r = wp.rand_init(9781, y * W + x)
+    e4 = wp.vec4(wp.randf(r), wp.randf(r), wp.randf(r), wp.randf(r))
+    q = lens_sample(e4, z[1], table)
+    d = direction(c, (float(x) + 0.5 + q[0]) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5 + q[1]) / float(H) * 2.0)
+    off = wp.normalize(c.right) * (q[2] * c.lens) + wp.normalize(c.up) * (q[3] * c.lens)
+    h = trace(s, c.eye + off, d - off / c.focus)
+    g = light(V, o, h, 0)
+    k = c.coc
+    if h.obj >= 0:
+        k = c.coc * wp.abs(1.0 - c.focus / wp.max(wp.dot(h.p - c.eye, c.forward), 1e-4))
+    e = tone(wp.vec3(g[0], g[1], g[2]))
+    wp.atomic_add(acc, y, x, g)
+    wp.atomic_add(var, y, x, wp.vec3(e * g[3], e * e * g[3], 1.0))
+    wp.atomic_min(soft, y, x, k)
+
+
+@wp.kernel
+def k_join(todo: wp.array(dtype=wp.vec2i), many: wp.int32, acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2), acc1: wp.array(dtype=wp.vec4, ndim=2), var1: wp.array(dtype=wp.vec3, ndim=2)):
+    """Two means, one of what the picture knew and one of what the scene had to be asked for, each with the share it has of the pixel."""
+    t = todo[wp.tid()]
+    x = t[0]
+    y = t[1]
+    n0 = var[y, x][2]
+    n1 = var1[y, x][2]
+    if n1 > 0.0:
+        lost = float(many) - n0
+        if n0 > 0.0:
+            acc[y, x] = (acc[y, x] + acc1[y, x] * (lost / n1)) / float(many)
+        else:
+            acc[y, x] = acc1[y, x] / n1
+    elif n0 > 0.0:
+        acc[y, x] = acc[y, x] / n0
+    var[y, x] = wp.vec3(0.0, 0.0, 1.0)
+
+
+@wp.kernel
+def k_mist(c: Cam, W: wp.int32, H: wp.int32, P: Picture, many: wp.int32, start: wp.float32, depth: wp.float32, power: wp.float32, table: wp.array(dtype=wp.float32), out: wp.array(dtype=wp.float32, ndim=2)):
+    """Blender's mist pass, 0 near to 1 far, seen through the lens like the light."""
+    y, x = wp.tid()
+    r = wp.rand_init(9781, y * W + x)
+    e4 = wp.vec4(wp.randf(r), wp.randf(r), wp.randf(r), wp.randf(r))
+    top = P.top[(y + P.rim) / 8, (x + P.rim) / 8]
+    t = float(0.0)
+    n = float(0.0)
+    d = wp.length(direction(c, (float(x) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(H) * 2.0))
+    for i in range(many + 1):
+        q = P.inv[y + P.rim, x + P.rim]
+        if i > 0:
+            e = lens_sample(e4, i - 1, table)
+            h = look(P, c, float(x + P.rim) + 0.5 + e[0], float(y + P.rim) + 0.5 + e[1], e[2] * c.coc, -e[3] * c.coc, top, 0.0)
+            if h.ok == 0:
+                continue
+            q = h.inv
+        elif many > 0:
+            continue
+        m = 1.0
+        if q > 0.0:
+            m = wp.pow(wp.clamp((d / q - start) / depth, 0.0, 1.0), power)
+        t += m
+        n += 1.0
+    if n > 0.0:
+        out[y, x] = t / n
+    else:
+        q = P.inv[y + P.rim, x + P.rim]
+        out[y, x] = 1.0
+        if q > 0.0:
+            out[y, x] = wp.pow(wp.clamp((d / q - start) / depth, 0.0, 1.0), power)
 
 
 @wp.kernel
@@ -674,26 +984,29 @@ class Engine:
         c.coc = c.lens / c.focus / float(np.linalg.norm(q["right"])) * self.W / 2 if q["lens"] else 0.
         return c
 
-    def allot(self, n, moving_points, size=None, lamps=0):
+    def allot(self, n, moving_points, size=None, lamps=0, apart=False):
         W, H = size or (self.W, self.H)
         z = lambda t, *s: wp.zeros(s, dtype=t, device=self.d)
         V = Views()
         V.rgb, V.obj, V.z, V.ok, V.fresh = z(wp.vec3, n, H, W), z(wp.int32, n, H, W), z(wp.float32, n, H, W), z(wp.uint8, n, H, W), z(wp.float32, n, H, W)
         if lamps:
             V.base, V.lamp = z(wp.vec3, n, H, W), z(wp.vec3, n, lamps, H, W)
+        V.apart, V.hair = int(apart), z(wp.vec4, n, H, W) if apart else z(wp.vec4, 1, 1, 1)
         V.cam, V.moving = z(Cam, n), z(wp.vec3, n, max(moving_points, 1))
         return V
 
-    def record(self, V, k, cam, rgb=None, lamps=()):
+    def record(self, V, k, cam, rgb=None, lamps=(), hair=None):
         """Fills view k with the scene as it is posed now."""
         H, W = V.obj.shape[1:]
         c = self.cam(cam)
-        wp.launch(k_view, (H, W), [self.S, c, W, H, V.obj[k], V.z[k]], device=self.d)
+        wp.launch(k_view, (H, W), [self.S, c, V.apart, W, H, V.obj[k], V.z[k]], device=self.d)
         wp.launch(k_clean, (H, W), [V.obj[k], V.z[k], V.ok[k]], device=self.d)
         V.fresh[k].fill_(1.)
         wp.copy(V.cam, wp.array([c], dtype=Cam, device=self.d), k, 0, 1)
         if self.S.has_move:
             wp.copy(V.moving[k], self.m1.points)
+        if hair is not None:
+            wp.copy(V.hair[k], wp.array(np.ascontiguousarray(hair, np.float32), dtype=wp.vec4, device=self.d))
         if rgb is not None:
             up = lambda x: wp.array(np.ascontiguousarray(x[..., :3], np.float32), dtype=wp.vec3, device=self.d)
             wp.copy(V.base[k] if lamps else V.rgb[k], up(rgb))
@@ -762,14 +1075,58 @@ class Engine:
                 self.m1.refit()
             wp.launch(k_lens, n, a[:1] + [c] + a[2:] + [todo, first + m * k, k, self.table, self.acc, self.var, self.soft], device=self.d)
 
-    def frame(self, V, cam, times, now, first=8, most=32, limit=.004, blur=.35, shutter=None):
+    def picture(self, c):
+        """Memory for the frame's own sharp picture, wide enough for the blur of things at infinity."""
+        rim = min(int(np.ceil(c.coc)) + 2, 64)
+        if getattr(self, "P", None) is None or not rim <= self.P.rim <= rim + 12:
+            rim += 4                                           # the focus may move a little without new memory
+            w, h = self.W + 2 * rim, self.H + 2 * rim
+            z = lambda t, *s: wp.zeros(s or (h, w), dtype=t, device=self.d)
+            P = self.P = Picture()
+            P.rgb, P.obj, P.inv, P.nrm, P.rim = z(wp.vec4), z(wp.int32), z(wp.float32), z(wp.vec3), rim
+            P.top, self.tops = z(wp.float32, (h + 7) // 8, (w + 7) // 8), z(wp.float32, (h + 7) // 8, (w + 7) // 8)
+            self.acc1, self.var1 = z(wp.vec4, self.H, self.W), z(wp.vec3, self.H, self.W)
+        return self.P
+
+    def looked(self, V, a, c, n, many, rays, sharp):
+        """The lens, mostly out of the picture. Returns how many rays the scene had to answer."""
+        P, W, H, d = self.P, self.W, self.H, self.d
+        self.tops.zero_()
+        wp.launch(k_top, P.inv.shape, [P.inv, self.tops], device=d)
+        wp.launch(k_reach, self.tops.shape, [self.tops, c.coc, c.focus, P.top], device=d)
+        self.acc1.zero_()
+        self.var1.zero_()
+        part, total = -(-n // 4), 0                            # in parts: the list of lost rays has room for all of them
+        if getattr(self, "lost", None) is None or len(self.lost) < part * rays:
+            self.lost = wp.zeros(part * rays, dtype=wp.vec2i, device=d)
+        for start in range(0, n, part):
+            self.count.zero_()
+            wp.launch(k_look, min(part, n - start), [c, W, P, self.todo, start, many, rays, sharp, self.table, self.acc, self.var, self.soft, self.count, self.lost], device=d)
+            k = int(self.count.numpy()[0])
+            if k:
+                wp.launch(k_lost, k, a + [self.todo, self.lost, self.table, self.acc1, self.var1, self.soft], device=d)
+            total += k
+        wp.launch(k_join, n, [self.todo, many, self.acc, self.var, self.acc1, self.var1], device=d)
+        return total
+
+    def frame(self, V, cam, times, now, first=8, most=32, limit=.004, blur=.35, shutter=None, many=0, sharp=1.):
         """One output frame, linear light, left in GPU memory. Returns how many pixels needed how many lens rays.
-        shutter: cameras and corner points of the moving triangles when it opens, half way, and when it closes."""
+        shutter: cameras and corner points of the moving triangles when it opens, half way, and when it closes.
+        many: that many lens samples a pixel are looked up in the frame's own sharp picture first, and the scene is only asked for those of the
+        first `first` that find nothing there. 0, or a shutter: every one is a ray through the scene."""
         W, H, d = self.W, self.H, self.d
         c = self.cam(cam)
         a = [self.S, c, V, self.near(times, now), W, H]
         self.tiles.zero_()
-        wp.launch(k_first, (H, W), a + [self.out, self.obj, self.inv, self.nrm, self.tiles], device=d)
+        many = 0 if shutter else many
+        if many:
+            P = self.picture(c)
+            r = P.rim
+            wp.launch(k_wide, P.obj.shape, a + [P, self.tiles], device=d)
+            for p, q in ((P.rgb, self.out), (P.obj, self.obj), (P.inv, self.inv), (P.nrm, self.nrm)):
+                wp.copy(q, p[r:r + H, r:r + W])
+        else:
+            wp.launch(k_first, (H, W), a + [self.out, self.obj, self.inv, self.nrm, self.tiles], device=d)
         if shutter:
             cams, tri = shutter
             points = [wp.array(q.reshape(-1, 3), dtype=wp.vec3, device=d) for q in tri] if self.S.has_move else None
@@ -784,7 +1141,10 @@ class Engine:
         wp.launch(k_hard, (H, W), [self.obj, self.inv, self.tiles, blur, self.count, self.todo], device=d)
         n = int(self.count.numpy()[0])
         m = 0
-        if n:
+        if n and many:
+            m = self.asked = self.looked(V, a, c, n, many, first, sharp)      # rays through the scene, besides the one per pixel
+            wp.launch(k_put, n, [self.todo, self.acc, self.var, self.soft, self.out], device=d)
+        elif n:
             self.soft.zero_()
             self.lens_rays(V, a, cam, self.todo, n, 0, first, shutter)
             self.count.zero_()
@@ -809,6 +1169,14 @@ class Engine:
         x = np.ones((self.H, self.W, 4), np.float32)
         x[..., :3] = rgb[..., :3]
         wp.copy(self.out, wp.array(x, dtype=wp.vec4, device=self.d))
+
+    def mist(self, cam, start, depth, falloff, many=32):
+        """The mist pass of the frame drawn last (needs the picture of `many` lens samples)."""
+        q = wp.zeros((self.H, self.W), dtype=wp.float32, device=self.d)
+        power = dict(QUADRATIC=2., LINEAR=1., INVERSE_QUADRATIC=.5)[falloff]
+        c = self.cam(cam)
+        wp.launch(k_mist, (self.H, self.W), [c, self.W, self.H, self.P, many if c.coc else 0, start, max(depth, 1e-6), power, self.table, q], device=self.d)
+        return q.numpy()
 
     def shown(self, gain=1.):
         """The frame as bytes, through the view transform."""

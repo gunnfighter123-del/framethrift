@@ -12,6 +12,7 @@ import bpy
 import numpy as np
 import framethrift as ft
 import engine
+import exr
 
 
 def fingerprint(S, film, f, g, box):
@@ -98,7 +99,7 @@ class Clock(dict):
 HAIR = 1 << 20               # objects numbered from here on are made of strands
 
 
-def ribbons(ob, m, eye, most=30000, points=16, short=.01):
+def ribbons(ob, m, eye, most=30000, points=24, short=.01):
     """The strands of a hair object as ribbons that face the camera: (n, 3, 3), or None for fluff too short to be worth it, which
     stays in the picture as if painted on the skin. Of very many strands some are left out and the rest made wider."""
     d = ob.data
@@ -119,9 +120,23 @@ def ribbons(ob, m, eye, most=30000, points=16, short=.01):
         return None
     step = -(-len(a) // most)
     a, size = a[::step], size[::step]
-    k = min(points, int(size.max()))
-    at = a[:, None] + np.rint(np.linspace(0, 1, k)[None] * (size[:, None] - 1)).astype(np.int32)
-    p, w = p[at], w[at] * step
+    # where the points of a ribbon go: close together where strands bend, on the smooth curve Cycles draws through the points of the file
+    m = int(size.max())
+    if m > 2:
+        t = np.linspace(0, 1, m)
+        x = p[a[few][:, None] + np.rint(t[None] * (size[few][:, None] - 1)).astype(np.int32)]
+        bend = np.sqrt(np.linalg.norm(x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2], axis=2).mean(0) + 1e-9)
+        bend = np.concatenate([[bend[0]], (bend[1:] + bend[:-1]) / 2, [bend[-1]]])
+        far = np.concatenate([[0], np.cumsum(bend / bend.sum() + .2 / (m - 1))])
+        t = np.interp(np.linspace(0, far[-1], points), far, t)
+    else:
+        t = np.array([0., 1.])
+    at = t[None] * (size[:, None] - 1)
+    i = np.minimum(at.astype(np.int32), np.maximum(size[:, None] - 2, 0))
+    u = (at - i).astype(np.float32)[..., None]
+    q = [p[a[:, None] + np.clip(i + k, 0, size[:, None] - 1)] for k in (-1, 0, 1, 2)]
+    w = (w[a[:, None] + i] * (1 - u[..., 0]) + w[a[:, None] + np.minimum(i + 1, size[:, None] - 1)] * u[..., 0]) * step
+    p = .5 * (2 * q[1] + (q[2] - q[0]) * u + (2 * q[0] - 5 * q[1] + 4 * q[2] - q[3]) * u ** 2 + (3 * q[1] - q[0] - 3 * q[2] + q[3]) * u ** 3)
     along = np.empty_like(p)
     along[:, 1:-1], along[:, 0], along[:, -1] = p[:, 2:] - p[:, :-2], p[:, 1] - p[:, 0], p[:, -1] - p[:, -2]
     across = np.cross(along, p - eye)
@@ -793,7 +808,7 @@ def plan_whole(E, C, clock, film, a, pick, big, gain, lamps):
             E.pose(film.poses[f][0])
         engine.wp.synchronize()
         t = time.perf_counter()
-        E.frame(V, film.cams[f], order, f, a.first, a.most, a.limit, shutter=film.open.get(f))
+        E.frame(V, film.cams[f], order, f, a.first, a.most, a.limit, shutter=film.open.get(f), many=a.many)
         E.shown().copy()
         lens.append(time.perf_counter() - t)
     a.lens = float(np.mean(lens[1:]))                          # the first one may compile or upload
@@ -900,6 +915,35 @@ class Cycles:
         clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
         return clock("read EXR", self.read, p)
 
+    def parted(self, clock, strands, part, clouds, rim, clean=True):
+        """The scene without its strands ("bare"), the strands alone ("hair"), or only the glowing clouds in front of everything ("cloud").
+        What is left out still casts its shadow and still blocks the view."""
+        only = part != "bare"
+        self.sharp()
+        r, was = self.S.render, []
+
+        def put(o, k, v):
+            if getattr(o, k) != v:
+                was.append((o, k, getattr(o, k)))
+                setattr(o, k, v)
+        for o in self.S.objects:
+            if o.name_full in strands:
+                put(o, "visible_camera", o.visible_camera and part == "hair")
+            elif o.name_full in clouds:
+                put(o, "visible_camera", o.visible_camera and part != "hair")
+            elif only and o.type in ("MESH", "CURVE", "CURVES", "SURFACE", "FONT", "META", "VOLUME"):
+                put(o, "is_holdout", True)
+        if only:
+            put(r, "film_transparent", True)
+            put(self.S.cycles, "use_denoising", part == "hair" and clean and self.S.cycles.use_denoising)
+            if part == "cloud":
+                put(self.S.cycles, "samples", 4)
+        try:
+            return self.path_trace(clock, rim=rim)
+        finally:
+            for o, k, v in reversed(was):
+                setattr(o, k, v)
+
     def plain(self, clock, samples, box=None):
         """The frame as the file asks for it, with fewer samples, or a box of it."""
         if not self.kept:                                      # stays that way until the next view: every change makes Cycles read the scene again
@@ -949,7 +993,9 @@ class Writer:
         while (j := self.q.get()) is not None:
             t = time.perf_counter()
             try:
-                f, x = j
+                f, x, *more = j
+                if more and more[0]:
+                    exr.write(os.path.join(self.a.exr, f"{f:04d}.exr"), more[0])
                 if self.pipe:
                     self.pipe.stdin.write(x.tobytes())
                 if self.a.out:
@@ -1031,6 +1077,17 @@ def fill_holes(E, C, clock, film, a, f, tile=32):
     return area / (W * H)
 
 
+def passes(E, film, f):
+    """The frame as Blender's multilayer files have it: linear light and, if the world has it, mist."""
+    x, name = E.out.numpy(), film.S.view_layers[0].name + "."
+    q = {name + "Combined." + k: x[..., i] for i, k in enumerate("RGB")} | {name + "Combined.A": np.ones(x.shape[:2], np.float32)}
+    w = film.S.world
+    if w and getattr(E, "P", None) is not None:
+        m = w.mist_settings
+        q[name + "Mist.Z"] = E.mist(film.cams[f], m.start, m.depth, m.falloff)
+    return q
+
+
 def shot(a, clock, film, E, C, big, out, lamps):
     S, F = film.S, film.all
     film.steady = {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
@@ -1070,19 +1127,21 @@ def shot(a, clock, film, E, C, big, out, lamps):
             if f is not None and len(pick) < 60:
                 pick = sorted({*pick, f})
     rim = 0 if a.partial else film.rim(E.W, a.scale)
-    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, (big[0] + 2 * rim, big[1] + 2 * rim), len(lamps.groups))
+    strands = {k[0] for k in film.hair if film.first.table.get(k)}
+    apart = a.apart and bool(strands) and not lamps.groups and not a.partial
+    V = E.allot(len(work) if a.partial and planned else min(len(pick) * 3 + 4, len(F)), len(film.poses[F[0]][0]) * 3 if film.table else 0, (big[0] + 2 * rim, big[1] + 2 * rim), len(lamps.groups), apart)
     each, slot, share = [], {}, {}
 
     def light(f, g, box=None):
         """g: -1 with the changing lamps off, otherwise that group alone added."""
-        lamps.set(lamps.groups[g] if g >= 0 else None)
+        lamps.set(lamps.groups[g] if not isinstance(g, str) and g >= 0 else None)
         kept = a.views and os.path.join(a.views, f"{f:04d}-{clock('fingerprint', fingerprint, S, film, f, g, box)}.npy")
         if kept and os.path.exists(kept):
             each.append(0.)
             clock["views reused"] = clock.get("views reused", 0) + 1
             return np.load(kept)
         t = time.perf_counter()
-        rgb = C.path_trace(clock, box, rim=rim)
+        rgb = C.parted(clock, strands, g, film.glow, rim) if g in ("bare", "hair", "cloud") else C.path_trace(clock, box, rim=rim)
         each.append(round(time.perf_counter() - t, 3))
         if kept:
             os.makedirs(a.views, exist_ok=True)
@@ -1093,14 +1152,18 @@ def shot(a, clock, film, E, C, big, out, lamps):
         k = slot[f] = len(slot)
         clock("frame_set", film.seek, f)                       # sets the camera anew, so the rim has to come after it
         if boxes is None:
-            base = light(f, -1)
+            base = light(f, "bare" if apart else -1)
+            hair = light(f, "hair") if apart else None
+            if apart and film.glow:                            # steam in front of the strands
+                x = light(f, "cloud")
+                hair = np.concatenate([hair[..., :3] * (1 - x[..., 3:]) + x[..., :3] * hair[..., 3:], hair[..., 3:]], -1)
         else:
             pieces = [(b[0], b[1], light(f, -1, b)) for b in boxes]
         if film.table:
             E.pose(film.poses[f][0])
         if boxes is None:
             share[f] = 1.
-            clock("store view", E.record, V, k, film.wide(f, big, rim), base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))])
+            clock("store view", E.record, V, k, film.wide(f, big, rim), base, [light(f, g).astype(np.float32) - base for g in range(len(lamps.groups))], hair)
         else:
             share[f] = round(sum((b[2] - b[0]) * (b[3] - b[1]) for b in boxes) / (big[0] * big[1]), 3)
             clock("store view", E.patch, V, k, film.cams[f], pieces)
@@ -1137,7 +1200,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
         t = time.perf_counter()
         if film.table:
             clock("refit", E.pose, film.poses[f][0])
-        draw = lambda: (clock("lamps", E.lamps, V, lamps.ratios(f), range(len(slot))), clock("frame", E.frame, V, film.cams[f], list(slot), f, a.first, a.most, a.limit, shutter=film.open.get(f)))[1]
+        draw = lambda: (clock("lamps", E.lamps, V, lamps.ratios(f), range(len(slot))), clock("frame", E.frame, V, film.cams[f], list(slot), f, a.first, a.most, a.limit, shutter=film.open.get(f), many=a.many))[1]
         rays.append(draw())
         if E.doubt > a.hole * E.W * E.H and f not in slot:     # no view saw this: never leave a hole
             print(f"framethrift V2: {100 * E.doubt / (E.W * E.H):.1f}% of frame {f} seen by no view, one more view", flush=True)
@@ -1154,7 +1217,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
         moments.append(E.moments if film.open else 1)
         x = clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())
         t_frames.append(time.perf_counter() - t)
-        clock("wait for the encoder", out.q.put, (f, x))
+        clock("wait for the encoder", out.q.put, (f, x, clock("linear passes", passes, E, film, f) if a.exr else None))
     pick = sorted(slot)
     if filled:
         print(f"framethrift V2: holes in {sum(q > 0 for q in filled)} frames filled by plain Cycles, {100 * sum(filled) / len(F):.2f}% of all pixels", flush=True)
@@ -1165,6 +1228,7 @@ def main(argv=None, seek=None):
     """seek(frame): sets the scene up for a frame, for animation driven by a script instead of keyframes"""
     p = argparse.ArgumentParser(prog="framethrift V2")
     p.add_argument("--out", help="folder for raw frames (.npy, 8 bit), for measuring")
+    p.add_argument("--exr", help="folder for linear frames with a mist pass, OpenEXR as Blender names it")
     p.add_argument("--video"); p.add_argument("--nvenc", action="store_true")
     p.add_argument("--start", type=int); p.add_argument("--end", type=int)
     p.add_argument("--samples", type=int, help="samples of the path traced views, default as in the file")
@@ -1183,13 +1247,17 @@ def main(argv=None, seek=None):
     p.add_argument("--differ", type=float, default=.002, help="disagreement of neighbouring views above which another is made between them")
     p.add_argument("--gain", type=float, default=.001, help="a view has to add this share of the picture")
     p.add_argument("--candidates", type=int, default=8)
+    p.add_argument("--apart", action=argparse.BooleanOptionalAction, default=False, help="experiment, about .2 dB for a third more path tracing: hair gets a picture of its own in every view, so that it does not mix with what is behind it")
     p.add_argument("--first", type=int, default=16); p.add_argument("--most", type=int, default=32)
+    p.add_argument("--many", type=int, default=64, help="lens samples a pixel looked up in the frame's own sharp picture; only where that has no answer --first rays go through the scene. 0: all of them do")
     p.add_argument("--limit", type=float, default=.002, help="noise of a pixel above which it gets all lens rays")
     p.add_argument("--views", help="folder that keeps the path traced views, to try other settings without Cycles")
     p.add_argument("--plan", help="what yonlendir.py says about the scene (JSON): lamps that only change power, cuts, changing materials")
     p.add_argument("--report", default="report.json")
     p.add_argument("--cycles-device")
     a = p.parse_args(sys.argv[sys.argv.index("--") + 1:] if argv is None else argv)
+    if a.exr:
+        os.makedirs(a.exr, exist_ok=True)
     if a.out:
         os.makedirs(a.out, exist_ok=True)
     S = bpy.context.scene
@@ -1227,7 +1295,7 @@ def main(argv=None, seek=None):
                renders=sum(len(q["view_seconds"]) for q in logs), lamp_groups=len(lamps.groups), seconds={k: round(v, 3) for k, v in clock.items()},
                frame_ms=dict(median=round(1e3 * float(np.median(t)), 2), worst=round(1e3 * max(t), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
                per_frame_ms=round(1e3 * total / len(F), 1), hard=round(float(np.mean([q[0] for q in rays])) / px, 4), harder=round(float(np.mean([q[1] for q in rays])) / px, 4),
-               rays_per_pixel=round(1 + float(np.mean([q[0] * a.first + q[1] * (a.most - a.first) for q in rays])) / px, 2), moments=[min(moments), max(moments)], triangles=max(q.tris for q in films))
+               rays_per_pixel=round(1 + float(np.mean([q[1] if a.many and not any(q_.open for q_ in films) else q[0] * a.first + q[1] * (a.most - a.first) for q in rays])) / px, 2), moments=[min(moments), max(moments)], triangles=max(q.tris for q in films))
     if E.d.is_cuda:
         rep["vram_used_mb"] = round((E.d.total_memory - E.d.free_memory) / 2 ** 20)
     with open(a.report, "w") as h:
