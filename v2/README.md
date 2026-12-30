@@ -223,8 +223,17 @@ Moving surfaces take their light from the views in which they faced the same way
 masa +.22, uc -.25 dB (cloud, small). With views far apart in time it matters more: 35.67 to 38.29 dB on one frame at 1920x1080. A point is no longer read from what stands
 in front of it in the same plane (the lip before the inside of an open mouth): 30.94 to 35.55 dB on one talking frame.
 
-`--share`: every view averages its own raw samples with those the other views have of the same surface, and is denoised after that. Shot 52, 480x270, cloud, one run:
-all samples 38.61 dB, half of them 37.51, half of them shared **39.08**. Off by default until the card has measured its price: here path tracing took twice as long with it.
+`--share`: every view averages its own raw samples with those the other views have of the same surface, and is denoised after that. Shot 52, 480x270, 25 frames, cloud, one run each:
+
+| Samples in a view | Views | dB | Seconds in all |
+|---|---|---|---|
+| All | 7 | 38.61 | 202 |
+| Half | 7 | 37.51 | 137 |
+| Half, shared | 4 | 38.15 | 113 |
+| Half, shared | 7 | 38.38 | 148 |
+| Half, shared | 16 | 39.08 | 229 |
+
+Off by default until the card has measured it.
 
 Tried without gain: 4 to 8 lens rays first and 16 only where neighbours cannot help (1920x1080, a sixteenth of the picture, against 192 rays).
 24 to 37 % fewer rays, but 49.5 to 51.2 dB instead of 56.5. The first tries were 43 dB: pixels whose few rays missed a lamp got no more of them and pulled the mean down.

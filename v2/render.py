@@ -1201,6 +1201,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
         for f in pick:
             view(f)
         todo = list(zip(pick, pick[1:]))
+        differ = a.differ * (2 if together else 1)             # each view has noise of its own then, part of which passes for a change of light
         while todo and len(slot) < V.obj.shape[0]:             # two neighbours that disagree about the light get one in between
             found = []
             for p_, q_ in todo:
@@ -1215,7 +1216,7 @@ def shot(a, clock, film, E, C, big, out, lamps):
                     found.append((whole["differ"], p_, m, q_))
             todo = []
             for e, p_, m, q_ in sorted(found, reverse=True):
-                if e > a.differ and len(slot) < V.obj.shape[0]:
+                if e > differ and len(slot) < V.obj.shape[0]:
                     view(m)
                     todo += [(p_, m), (m, q_)]
     pick = sorted(slot)
