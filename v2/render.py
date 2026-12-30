@@ -494,6 +494,8 @@ class Film:
             if ob.type not in ft.GEOMETRY | {"CURVES"} or not ob.visible_camera or ob.hide_render or ob.name_full in self.glow:
                 continue
             up = inst.parent.name_full if inst.is_instance and inst.parent else ""
+            if up == ob.name_full and inst.parent.type in ("CURVE", "SURFACE", "FONT"):
+                continue                                       # the surface of a curve comes along twice, once as an instance of itself
             key = (ob.name_full, up, tuple(inst.persistent_id) if inst.is_instance else ())
             if key in first.table and key not in self.extra and key[0] not in self.follow and up not in self.follow:
                 here.add(key)

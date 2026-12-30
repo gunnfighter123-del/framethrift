@@ -199,6 +199,9 @@ Most of what is left: steam, which V2 stores as if painted on what is behind it;
 `--apart` takes a third more path tracing for .2 dB and stays off.
 `--exr DIR` writes linear frames with Blender's mist pass.
 
+Curves (railings, the rim of the wheel) used to come twice, once as an instance of themselves; the two surfaces fought and left holes. Without the
+second: shot 38 of the third part 31.6 to 34.8 dB, and 6 views instead of 25.
+
 Tried without gain: 4 to 8 lens rays first and 16 only where neighbours cannot help (1920x1080, a sixteenth of the picture, against 192 rays).
 24 to 37 % fewer rays, but 49.5 to 51.2 dB instead of 56.5. The first tries were 43 dB: pixels whose few rays missed a lamp got no more of them and pulled the mean down.
 
