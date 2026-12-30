@@ -851,7 +851,7 @@ def price(work, big, a):
 
 class Cycles:
     def __init__(self, S, size, samples):
-        self.S, self.tmp, self.kept, self.raw = S, tempfile.mkdtemp(prefix="ft2-"), [], None
+        self.S, self.tmp, self.kept, self.raw, self.noisy = S, tempfile.mkdtemp(prefix="ft2-"), [], None, False
         r = S.render
         self.own = [(o, k, getattr(o, k)) for o, k in ((r, "use_motion_blur"), (r, "resolution_x"), (r, "resolution_y"), (r, "resolution_percentage"), (S.camera.data.dof, "use_dof"), (S.cycles, "filter_width"), (S.cycles, "samples"))]
         self.lens = S.camera.data.dof.use_dof
@@ -919,15 +919,18 @@ class Cycles:
         self.S.render.filepath = p
         self.S.camera.data.dof.use_dof = lens
         layer = bpy.context.view_layer if bpy.context.scene == self.S else self.S.view_layers[0]
-        stored, layer.cycles.denoising_store_passes = layer.cycles.denoising_store_passes, raw
+        stored = layer.cycles.denoising_store_passes
+        if stored != raw:                                      # any change, and Cycles reads the scene again
+            layer.cycles.denoising_store_passes = raw
         try:
             clock("cycles", bpy.ops.render.render, write_still=True, scene=self.S.name)
         finally:
-            layer.cycles.denoising_store_passes = stored
+            if stored != raw and not self.noisy:
+                layer.cycles.denoising_store_passes = stored
             if raw and hasattr(s, "media_type"):
                 s.media_type = "IMAGE"
         if raw:
-            x, *self.raw = clock("read EXR", share.read, p, "Combined", "Noisy Image", "Denoising Albedo", "Denoising Normal")
+            x, *self.raw = clock("read EXR", share.read, p, "Combined", "Noisy Image" if self.S.cycles.use_denoising else "Combined", "Denoising Albedo", "Denoising Normal")
             return x
         return clock("read EXR", self.read, p)
 
@@ -968,6 +971,17 @@ class Cycles:
                 setattr(o, k, v)
         self.S.cycles.samples = samples
         return self.path_trace(clock, box, self.lens, plain=True)
+
+    def few(self, clock, samples, seed):
+        """The frame as the file asks for it, lens and all, but with few samples: the denoised picture, and before that, albedo and normal, half floats."""
+        c = self.S.cycles
+        if not self.noisy:                                     # once: these settings stay until the shot is done
+            self.noisy, c.use_animated_seed = True, False
+            for o, k, v in self.own:
+                setattr(o, k, v)
+            c.use_adaptive_sampling = False
+        c.seed, c.samples = seed, samples
+        return self.path_trace(clock, None, self.lens, plain=True, raw=True), self.raw
 
     def probe(self, clock, size):
         """The whole frame, small."""
@@ -1104,8 +1118,111 @@ def passes(E, film, f):
     return q
 
 
+def restless(film, E, thin=8):
+    """What the picture shows of the moving surfaces: turns(p, q), for a thinned out grid of the pixels of frame p, says how far each one's surface has turned
+    at frame q, in radians, and how many of the other pixels show what stands still. Only surfaces in the picture count, each by its size there."""
+    F, W, H = film.all, E.W // thin, E.H // thin
+    V, tris = E.allot(1, len(film.poses[F[0]][0]) * 3, size=(W, H)), []
+    for f in F:
+        E.pose(film.poses[f][0])
+        E.record(V, 0, film.cams[f])
+        t = E.spots(V, 0)
+        tris.append(t[t % 2 == 1] // 2)
+    use, at = np.unique(np.concatenate(tris)), []
+    for f in F:
+        t = film.poses[f][0][use]
+        n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+        at.append(((n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)).astype(np.float32), t.mean(1), film.poses[f][0][::97, 0].copy()))
+    tris = [np.searchsorted(use, t) for t in tris]
+
+    def turns(p, q):
+        k, moved = tris[p], float(np.median(np.linalg.norm(at[p][2] - at[q][2], axis=1))) / (E.size * 33)      # as in gathered()
+        return np.arccos(np.clip(np.abs((at[p][0][k] * at[q][0][k]).sum(1)), 0, 1)) + moved, W * H - len(k)
+    return turns
+
+
+def drawn_frames(F, turns, a, target):
+    """Which frames Cycles renders for gather(), and with how many samples: rarely where nobody moves, every one where somebody turns.
+    turns: see restless(), None if nothing moves. target: samples every frame of the film should have, its own and those lent to it."""
+    def fast(p, q):                                            # what nineteen of twenty pixels stay below
+        if not turns:
+            return 0.
+        t, rest = turns(p, q)
+        return float(np.percentile(np.concatenate([t, np.zeros(rest)]), 95))
+
+    def need(p):                                               # the noise left is the mean over the pixels: one that gets no help needs all its samples itself
+        near = [q for q in i if abs(p - q) <= a.reach]
+        if not turns:
+            return 1 / len(near)
+        got, rest = 0., 0
+        for q in near:
+            t, rest = turns(p, q)
+            got = got + 1 / (1 + (t / a.pose) ** 2 if a.pose > 0 else np.ones_like(t))
+        return float((np.sum(1 / got) if len(t) else 0) + rest / len(near)) / (len(t) + rest)
+
+    i = [0]
+    while i[-1] < len(F) - 1:
+        j = i[-1] + 1
+        while j < len(F) - 1 and j - i[-1] < a.every and fast(i[-1], j + 1) <= a.pose / 2:
+            j += 1
+        i.append(j)
+    return {F[p]: int(np.clip(np.ceil(target * need(p)), 2, target)) for p in i}
+
+
+def gather(a, clock, film, E, C, out):
+    """No views: Cycles renders some frames as the file asks for them, lens and all, with few samples and no denoiser. Every frame of the film is then put
+    together from the raw samples of the rendered frames up to a.reach away, found by triangle and place on it, and denoised once.
+    For shots where a frame costs much before its first sample. The light has to stay the same: a frame does not ask others across a change."""
+    S, F = film.S, film.all
+    clock("read scene", film.more)
+    clock("BVH", E.still, *film.still)
+    clock("BVH", E.moving, *(film.spread if film.table else film.gather(None, None)))
+    lit, target = sorted(film.lit), a.samples or a.full_samples
+    count = dict.fromkeys(F, target) if lit else clock("motion", lambda: drawn_frames(F, restless(film, E) if film.table else None, a, target))
+    drawn, reach = sorted(count), 0 if lit else a.reach
+    places = max(sum(f - reach <= g <= f + reach for g in drawn) for f in F) + 1
+    V = E.allot(places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
+    clean = clock("share: start denoiser", share.Denoiser, E.d.is_cuda)
+    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering, these change: {lit}" if lit else ""), flush=True)
+    held, raw, t_frames, each, helped, todo = {}, {}, [], [], [], list(drawn)
+    for f in F:
+        t = time.perf_counter()
+        while todo and todo[0] <= f + reach:
+            g = todo.pop(0)
+            clock("frame_set", film.seek, g)
+            q = time.perf_counter()
+            light, x = C.few(clock, count[g], g * 7919 % 2 ** 31)
+            each.append(round(time.perf_counter() - q, 3))
+            k = drawn.index(g) % places
+            held = {h: j for h, j in held.items() if j != k} | {g: k}
+            raw[k] = [clock("upload", E.upload, q) for q in (x[0], np.clip(x[1], 0, 1), x[2])]
+            if film.table:
+                clock("refit", E.pose, film.poses[g][0])
+            clock("store view", E.record, V, k, film.cams[g], light)
+        if film.table:
+            clock("refit", E.pose, film.poses[f][0])
+        E.record(V, places, film.cams[f])
+        p, q = max(g for g in drawn if g <= f), min(g for g in drawn if g >= f)
+        expect = [(held[f], 1.)] if p == q else [(held[p], q - f), (held[q], f - p)]
+        x, many = clock("gather", E.gathered, V, places, {k: count[g] for g, k in sorted(held.items()) if abs(g - f) <= reach}, raw, a.pose, a.trust, expect)
+        helped.append(round(many, 2))
+        E.show(clock("denoise", clean, *x))
+        E.doubt = 0
+        if a.exr:
+            E.depths(V, film.cams[f])
+        y = clock("view transform and copy", lambda: E.shown(2. ** (film.expo[f] - C.expo)).copy())
+        t_frames.append(time.perf_counter() - t)
+        clock("wait for the encoder", out.q.put, (f, y, clock("linear passes", passes, E, film, f) if a.exr else None))
+    clean.close()
+    C.noisy = False
+    return dict(range=[F[0], F[-1]], method="gather", same=None, views=drawn, rim=0, checks=[], probes=[], unseen=0., share={}, doubt=[0.] * len(F), view_seconds=each, moving=len(film.table), lit=lit, rays=[(0, 0)] * len(F),
+                t=t_frames, moments=[1] * len(F), helped=helped)
+
+
 def shot(a, clock, film, E, C, big, out, lamps):
     S, F = film.S, film.all
+    if a.method == "gather":
+        return gather(a, clock, film, E, C, out)
     film.steady = {S.objects[n].data.name_full for n in lamps.steady} | set(lamps.steady) | film.lamp_data(lamps.steady)
     film.lit -= film.steady
 
@@ -1283,7 +1400,11 @@ def main(argv=None, seek=None):
     p.add_argument("--gap", type=int, default=12, help="longest distance between views where something moves; with --partial only what moves is rendered again")
     p.add_argument("--partial", action=argparse.BooleanOptionalAction, default=False, help="experiment, no gain so far: views between the first ones render only what changed")
     p.add_argument("--wrong", type=float, default=.02, help="partial views: distance from the check render above which a tile is rendered again; about .01 is noise")
-    p.add_argument("--method", choices=("auto", "v2", "cycles"), default="auto", help="auto: per shot, plain Cycles where V2 would have to path trace too much")
+    p.add_argument("--method", choices=("auto", "v2", "cycles", "gather"), default="auto", help="auto: per shot, plain Cycles where V2 would have to path trace too much; gather: no views, see gather()")
+    p.add_argument("--every", type=int, default=4, help="gather: at least one frame in so many is rendered. --samples is then what a frame has in the end, most of it lent by others")
+    p.add_argument("--reach", type=int, default=8, help="gather: how many frames before and after a frame lend it their samples")
+    p.add_argument("--pose", type=float, default=.05, help="gather: radians by which a surface may have turned until its samples count half; 0: no limit")
+    p.add_argument("--trust", type=float, default=.5, help="gather: difference of the light above which samples count less than half; 0: no limit")
     p.add_argument("--turn", type=float, default=10., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
     p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
     p.add_argument("--flash", type=float, default=.01, help="a frame whose light jumps gets a view when the picture would be this wrong without")
@@ -1339,7 +1460,7 @@ def main(argv=None, seek=None):
     total = time.time() - T0
     px = W * H
     t, rays, moments = ([x for q in logs for x in q[k]] for k in ("t", "rays", "moments"))
-    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "method", "same", "views", "share", "checks", "probes", "unseen", "rim", "doubt", "view_seconds", "moving", "lit")} for q in logs],
+    rep = dict(frames=len(F), size=[W, H], samples=S.cycles.samples, view_scale=a.scale, device=str(E.d), shots=[{k: q[k] for k in ("range", "method", *(["helped"] if "helped" in q else []), "same", "views", "share", "checks", "probes", "unseen", "rim", "doubt", "view_seconds", "moving", "lit")} for q in logs],
                renders=sum(len(q["view_seconds"]) for q in logs), lamp_groups=len(lamps.groups), seconds={k: round(v, 3) for k, v in clock.items()},
                frame_ms=dict(median=round(1e3 * float(np.median(t)), 2), worst=round(1e3 * max(t), 2)), encoder_busy=round(out.busy, 3), total=round(total, 3),
                per_frame_ms=round(1e3 * total / len(F), 1), hard=round(float(np.mean([q[0] for q in rays])) / px, 4), harder=round(float(np.mean([q[1] for q in rays])) / px, 4),

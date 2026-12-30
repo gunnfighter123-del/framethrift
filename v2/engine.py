@@ -521,6 +521,146 @@ def k_share(V: Views, i: wp.int32, k: wp.int32, still: wp.float32, tri: wp.array
     rgb[y, x] += wp.vec4(g[0], g[1], g[2], 1.0) * w
 
 
+@wp.func
+def same(V: Views, k: wp.int32, c: Cam, y: wp.int32, x: wp.int32, obj: wp.int32, p: wp.vec3, far: wp.float32) -> wp.int32:
+    """Whether pixel x, y of picture k looks at that object, and not too far from that point."""
+    if V.obj[k, y, x] != obj:
+        return 0
+    if obj < 0:
+        return 1
+    q = c.eye + direction(c, (float(x) + 0.5) / float(V.obj.shape[2]) * 2.0 - 1.0, 1.0 - (float(y) + 0.5) / float(V.obj.shape[1]) * 2.0) * V.z[k, y, x]
+    if wp.length(q - p) > far:
+        return 0
+    return 1
+
+
+@wp.func
+def carried(V: Views, k: wp.int32, obj: wp.int32, tri: wp.int32, at: wp.vec2, nrm: wp.vec3, p: wp.vec3) -> wp.vec4:
+    """Where in space a surface point was in picture k, and by how much its surface has turned since."""
+    if obj < 0:
+        q = V.cam[k].eye + p * FAR
+        return wp.vec4(q[0], q[1], q[2], 0.0)
+    if tri % 2 == 0:
+        return wp.vec4(p[0], p[1], p[2], 0.0)
+    t = tri / 2 * 3
+    a = V.moving[k, t]
+    b = V.moving[k, t + 1]
+    e = V.moving[k, t + 2]
+    q = a * at[0] + b * at[1] + e * (1.0 - at[0] - at[1])
+    return wp.vec4(q[0], q[1], q[2], wp.acos(wp.clamp(wp.abs(wp.dot(wp.normalize(wp.cross(b - a, e - a)), wp.normalize(nrm))), 0.0, 1.0)))
+
+
+@wp.func
+def lum(c: wp.vec3) -> wp.float32:
+    return c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1 + 0.002
+
+
+@wp.kernel
+def k_expect(V: Views, i: wp.int32, k: wp.int32, w: wp.float32, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
+             ref: wp.array(dtype=wp.vec2, ndim=2)):
+    """The light a frame that was not rendered should have, from the denoised picture of a neighbour."""
+    y, x = wp.tid()
+    c = V.cam[k]
+    H = V.obj.shape[1]
+    W = V.obj.shape[2]
+    obj = V.obj[i, y, x]
+    m = carried(V, k, obj, tri[y, x], uv[y, x], nrm[y, x], away[y, x])
+    p = wp.vec3(m[0], m[1], m[2])
+    s = screen(c, p)
+    xi = int(wp.floor((s[0] * 0.5 + 0.5) * float(W)))
+    yi = int(wp.floor((0.5 - s[1] * 0.5) * float(H)))
+    if s[2] <= 0.0 or xi < 0 or yi < 0 or xi >= W or yi >= H:
+        return
+    far = 24.0 * s[2] * wp.length(c.right) / float(W)
+    if obj >= HAIR:
+        far = far * 4.0
+    if same(V, k, c, yi, xi, obj, p, far) == 1:
+        ref[y, x] += wp.vec2(lum(V.rgb[k, yi, xi]), 1.0) * w
+
+
+@wp.kernel
+def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.float32, pose: wp.float32, trust: wp.float32, ref: wp.array(dtype=wp.vec2, ndim=2), tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
+             raw: wp.array(dtype=wp.vec3h, ndim=2), albedo: wp.array(dtype=wp.vec3h, ndim=2), normal: wp.array(dtype=wp.vec3h, ndim=2),
+             rgb: wp.array(dtype=wp.vec4, ndim=2), alb: wp.array(dtype=wp.vec4, ndim=2), nor: wp.array(dtype=wp.vec4, ndim=2),
+             rgb2: wp.array(dtype=wp.vec4, ndim=2), alb2: wp.array(dtype=wp.vec4, ndim=2), nor2: wp.array(dtype=wp.vec4, ndim=2)):
+    """Adds to frame i the samples rendered frame k has where the same surface point was then. What the lens blurs is found by the point in the middle:
+    both frames are blurred alike. rgb2, alb2, nor2 are for pixels nobody else can help."""
+    y, x = wp.tid()
+    c = V.cam[k]
+    H = V.obj.shape[1]
+    W = V.obj.shape[2]
+    obj = V.obj[i, y, x]
+    m = carried(V, k, obj, tri[y, x], uv[y, x], nrm[y, x], away[y, x])
+    p = wp.vec3(m[0], m[1], m[2])
+    turn = m[3]
+    if obj >= 0 and tri[y, x] % 2 == 1:
+        turn += still
+    s = screen(c, p)
+    if s[2] <= 0.0:
+        return
+    fx = int(wp.floor((s[0] * 0.5 + 0.5) * float(W)))
+    fy = int(wp.floor((0.5 - s[1] * 0.5) * float(H)))
+    xi = wp.clamp(fx, 0, W - 1)
+    yi = wp.clamp(fy, 0, H - 1)
+    far = 24.0 * s[2] * wp.length(c.right) / float(W)
+    if obj >= HAIR:
+        far = far * 4.0
+    w = many
+    if pose > 0.0:
+        w = many / (1.0 + (turn / pose) * (turn / pose))
+    if fx == xi and fy == yi:
+        if same(V, k, c, yi, xi, obj, p, far) == 1:
+            g = half(raw[yi, xi])
+            h = half(albedo[yi, xi])
+            n = half(normal[yi, xi])
+            l = float(1.0)
+            r = ref[y, x]
+            if trust > 0.0 and r[1] > 0.0:                     # its light was another one: a shadow went by, a highlight wandered
+                a2 = r[0] / r[1]
+                b2 = lum(V.rgb[k, yi, xi])
+                d = 2.0 * wp.abs(a2 - b2) / (a2 + b2) / trust
+                l = 1.0 / (1.0 + d * d * d * d)
+            rgb[y, x] += wp.vec4(g[0], g[1], g[2], 1.0) * (w * l)
+            alb[y, x] += wp.vec4(h[0], h[1], h[2], 1.0) * w
+            nor[y, x] += wp.vec4(n[0], n[1], n[2], 1.0) * w
+            return
+    for j in range(-2, 3):
+        for q in range(-2, 3):
+            a1 = wp.clamp(yi + j, 0, H - 1)
+            b1 = wp.clamp(xi + q, 0, W - 1)
+            w2 = 0.0
+            if j == 0 and q == 0:                              # whatever is there is still better than nothing
+                w2 = 0.001
+            if same(V, k, c, a1, b1, obj, p, far) == 1:
+                w2 = w / (1.0 + float(j * j + q * q))
+            if w2 > 0.0:
+                g = half(raw[a1, b1])
+                h = half(albedo[a1, b1])
+                n = half(normal[a1, b1])
+                rgb2[y, x] += wp.vec4(g[0], g[1], g[2], 1.0) * w2
+                alb2[y, x] += wp.vec4(h[0], h[1], h[2], 1.0) * w2
+                nor2[y, x] += wp.vec4(n[0], n[1], n[2], 1.0) * w2
+
+
+@wp.kernel
+def k_gathered(a: wp.array(dtype=wp.vec4, ndim=2), b: wp.array(dtype=wp.vec4, ndim=2), out: wp.array(dtype=wp.vec3, ndim=2)):
+    y, x = wp.tid()
+    q = a[y, x]
+    if q[3] <= 1e-6:
+        q = b[y, x]
+    out[y, x] = wp.vec3(q[0], q[1], q[2]) / wp.max(q[3], 1e-9)
+
+
+@wp.kernel
+def k_crisp(a: wp.array(dtype=wp.vec3, ndim=2), out: wp.array(dtype=wp.vec3, ndim=2)):
+    """Takes back the blur of having looked up the nearest pixel: half a pixel off at most, a variance of a twelfth."""
+    y, x = wp.tid()
+    H = a.shape[0]
+    W = a.shape[1]
+    s = a[wp.max(y - 1, 0), x] + a[wp.min(y + 1, H - 1), x] + a[y, wp.max(x - 1, 0)] + a[y, wp.min(x + 1, W - 1)] - a[y, x] * 4.0
+    out[y, x] = wp.max(a[y, x] - s / 24.0, wp.vec3(0.0))
+
+
 @wp.kernel
 def k_first(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
             out: wp.array(dtype=wp.vec4, ndim=2), obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), tiles: wp.array(dtype=wp.float32, ndim=2)):
@@ -1173,6 +1313,46 @@ class Engine:
             wp.launch(k_share, (H, W), [V, i, k, far, tri, uv, nrm, away, albedo, up(raw[k][0]), up(np.clip(raw[k][1], 0, 1)), up(raw[k][2]), *sums], device=self.d)
         sums = [x.numpy() for x in sums]
         return [x[..., :3] / x[..., 3:] for x in sums], float(sums[0][..., 3].mean())
+
+    def depths(self, V, cam):
+        """Fills the picture mist() reads, for a frame that was not made by frame()."""
+        P = self.picture(self.cam(cam))
+        wp.launch(k_wide, P.obj.shape, [self.S, self.cam(cam), V, self.near([0.], 0.), self.W, self.H, P, self.tiles], device=self.d)
+
+    def upload(self, x):
+        return wp.array(np.ascontiguousarray(np.nan_to_num(x), np.float16), dtype=wp.vec3h, device=self.d)
+
+    def spots(self, V, i):
+        """The triangle every pixel of recorded picture i shows, two times its number and one more if it moves, below 0 for none."""
+        H, W = V.obj.shape[1:]
+        z = lambda t: wp.zeros((H, W), dtype=t, device=self.d)
+        tri = z(wp.int32)
+        tri.fill_(-2)
+        wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, z(wp.vec2), z(wp.vec3), z(wp.vec3)], device=self.d)
+        return tri.numpy()
+
+    def gathered(self, V, i, frames, raw, pose=.05, trust=.5, expect=()):
+        """The frame posed now, put together from the raw samples of `frames`: number of a recorded picture -> its samples. raw: number -> its picture, albedo
+        and normal, uploaded. i is the place in V this frame may use. expect: (number, weight) of the pictures whose denoised light in V.rgb says what this
+        frame should look like. Returns the three for the denoiser and how many samples a pixel has on average."""
+        H, W = V.obj.shape[1:]
+        z = lambda t: wp.zeros((H, W), dtype=t, device=self.d)
+        tri, uv, nrm, away = z(wp.int32), z(wp.vec2), z(wp.vec3), z(wp.vec3)
+        wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, uv, nrm, away], device=self.d)
+        sums, ref = [z(wp.vec4) for _ in range(6)], z(wp.vec2)
+        for k, w in expect:
+            wp.launch(k_expect, (H, W), [V, i, k, float(w), tri, uv, nrm, away, ref], device=self.d)
+        for k, many in frames.items():
+            far = 0.
+            if self.S.has_move:
+                far = float(np.median(np.linalg.norm(wp.clone(V.moving[k][::97]).numpy() - wp.clone(V.moving[i][::97]).numpy(), axis=1))) / (self.size * 33)
+            wp.launch(k_gather, (H, W), [V, i, k, float(many), far, pose, trust, ref, tri, uv, nrm, away, *raw[k], *sums], device=self.d)
+        out = [z(wp.vec3) for _ in range(3)]
+        for q in range(3):
+            wp.launch(k_gathered, (H, W), [sums[q], sums[q + 3], out[q]], device=self.d)
+        crisp = z(wp.vec3)
+        wp.launch(k_crisp, (H, W), [out[1], crisp], device=self.d)
+        return [out[0].numpy(), crisp.numpy(), out[2].numpy()], float(sums[0].numpy()[..., 3].mean())
 
     def lamps(self, V, ratios, views):
         """Puts the changing lamps of these views at the power they have now."""
