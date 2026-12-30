@@ -18,7 +18,7 @@ There is nothing to install besides Blender. If you prefer buttons, use the [add
 
 ### On a GPU
 
-RTX 3060, OptiX, Windows, Blender 4.5.10, 25 frames at 1920x1080. One run each, measured with version 1.0; later versions have not been timed on a GPU. Both sides denoise on the GPU. Times include everything the tool does.
+RTX 3060, OptiX, Windows, Blender 4.5.10, 25 frames at 1920x1080. One run each, measured with version 1.0. A later version, 1.3.1, was timed on this card in one heavy film shot (24 frames, 1.5 million triangles): it reused nothing and was slower than plain Cycles (0.74x). 1.4.0 removes the likely reason, but has not been timed on a GPU yet. Both sides denoise on the GPU. Times include everything the tool does.
 
 | Scene | Samples | Full render | framethrift | Speed | Path traced | PSNR vs full render | Two full renders |
 |---|---|---|---|---|---|---|---|
