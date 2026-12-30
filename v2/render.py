@@ -95,6 +95,65 @@ class Clock(dict):
         return r
 
 
+HAIR = 1 << 20               # objects numbered from here on are made of strands
+
+
+def ribbons(ob, m, eye, most=20000, points=7, short=.01):
+    """The strands of a hair object as ribbons that face the camera: (n, 3, 3), or None for fluff too short to be worth it, which
+    stays in the picture as if painted on the skin. Of very many strands some are left out and the rest made wider."""
+    d = ob.data
+    n = len(d.points)
+    if not n:
+        return None
+    first = np.empty(len(d.curves) + 1, np.int32)
+    d.curve_offset_data.foreach_get("value", first)
+    p, w = np.empty(n * 3, np.float32), np.full(n, .01, np.float32)
+    d.position_data.foreach_get("vector", p)
+    if "radius" in d.attributes:
+        d.attributes["radius"].data.foreach_get("value", w)
+    p = p.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+    w *= abs(np.linalg.det(m[:3, :3])) ** (1 / 3)
+    a, size = first[:-1], np.diff(first)
+    few = slice(None, None, max(1, len(a) // 500))
+    if np.median(np.linalg.norm(p[(a + size - 1)[few]] - p[a[few]], axis=1) / np.linalg.norm(p[a[few]] - eye, axis=1)) < short:
+        return None
+    step = -(-len(a) // most)
+    a, size = a[::step], size[::step]
+    k = min(points, int(size.max()))
+    at = a[:, None] + np.rint(np.linspace(0, 1, k)[None] * (size[:, None] - 1)).astype(np.int32)
+    p, w = p[at], w[at] * step
+    along = np.empty_like(p)
+    along[:, 1:-1], along[:, 0], along[:, -1] = p[:, 2:] - p[:, :-2], p[:, 1] - p[:, 0], p[:, -1] - p[:, -2]
+    across = np.cross(along, p - eye)
+    across *= (w / np.maximum(np.linalg.norm(across, axis=2), 1e-12))[..., None]
+    l, q = p - across, p + across
+    return np.stack([l[:, :-1], q[:, :-1], q[:, 1:], l[:, :-1], q[:, 1:], l[:, 1:]], 2).reshape(-1, 3, 3).astype(np.float32)
+
+
+class Bound:
+    """A mesh whose modifiers (a bevel by angle, say) make another number of faces in every frame. The faces of the first frame are
+    tied to the mesh underneath, which keeps its own, and follow that."""
+
+    def __init__(self, base, corners, tri):
+        from mathutils.bvhtree import BVHTree
+        self.corners = corners.reshape(-1, 3)
+        p, self.back = np.unique(tri.reshape(-1, 3), axis=0, return_inverse=True)
+        tree = BVHTree.FromPolygons(base.tolist(), self.corners.tolist())
+        self.face = np.array([tree.find_nearest(q)[2] for q in p.tolist()])
+        a, M = self.frames(base)
+        self.at = np.linalg.solve(M, (p - a)[..., None])
+
+    def frames(self, base):
+        a, b, c = (base[self.corners[self.face, k]].astype(np.float64) for k in range(3))
+        n = np.cross(b - a, c - a)
+        n /= np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20) ** .5
+        return a, np.stack([b - a, c - a, n], -1) + np.eye(3) * 1e-12
+
+    def posed(self, base):
+        a, M = self.frames(base)
+        return (a + (M @ self.at)[..., 0]).astype(np.float32)[self.back.ravel()].reshape(-1, 3, 3)
+
+
 class Film:
     """Everything Blender knows about the shot. A third of the frames is read first, enough to choose the method; more() reads the rest."""
 
@@ -106,13 +165,20 @@ class Film:
         def note(scene, dg=None):
             for u in (dg.updates if dg else ()):
                 i = u.id
-                if isinstance(i, bpy.types.Object) and (u.is_updated_transform or u.is_updated_geometry) and i.type in ft.GEOMETRY | {"EMPTY", "ARMATURE"}:
+                if isinstance(i, bpy.types.Object) and (u.is_updated_transform or u.is_updated_geometry) and i.type in ft.GEOMETRY | {"EMPTY", "ARMATURE", "CURVES"}:
                     self.changed.add(i.original.name_full)
                 elif isinstance(i, bpy.types.Light) or isinstance(i, bpy.types.Object) and i.type == "LIGHT" or isinstance(i, (bpy.types.Material, bpy.types.World)):
                     self.heard_lit.add(i.original.name_full)
         self.seek(frames[0])
         self.first = first = ft.Geometry()
-        self.corners, self.follow, self.known, self.extra = {}, set(), -1, set()
+        self.bound, self.under, self.visible = {}, {}, set()
+        for ob in S.objects:
+            if ob.type == "MESH" and any(q.type in ("BEVEL", "BOOLEAN", "DECIMATE", "WELD", "MASK", "REMESH", "NODES") for q in ob.modifiers) and len(ob.data.polygons):
+                self.under[ob.name_full] = self.base(ob, np.array(ob.evaluated_get(dg).matrix_world, np.float32))
+        self.glow = {o.name_full for o in S.objects if o.material_slots and all(self.glows(q.material) for q in o.material_slots)}
+        for k in [k for k in first.table if k[0] in self.glow]:
+            del first.table[k]
+        self.corners, self.follow, self.known, self.extra, self.hair, self.bare = {}, set(), -1, set(), set(), set()
         self.expo, self.cams, self.there, self.shut, self.state, self.note, self.steady = {}, {}, {}, {}, {}, note, set()
         self.blur = S.render.use_motion_blur
         self.look_at(frames if len(frames) < 24 else sorted({*frames[::3], frames[-1]}))
@@ -135,6 +201,7 @@ class Film:
             self.seek(f)
             self.cams[f] = self.camera()
             there[f] = self.away()
+            self.leave_out([there[f]], self.cams[f])
             for n in self.heard_lit:
                 state.setdefault(n, {})[f] = self.look(n)
             self.expo[f] = S.view_settings.exposure
@@ -143,6 +210,7 @@ class Film:
                 for t in (f + mid - half, f + mid, f + mid + half):
                     self.seek(t)
                     shut[f].append((self.camera(), self.away()))
+                self.leave_out([q for _, q in shut[f]], shut[f][1][0], 1.)
         heard.remove(self.note)
         r.use_motion_blur = was
         frames = self.frames = sorted(self.cams)
@@ -157,18 +225,83 @@ class Film:
                 if x.shape[1]:
                     self.levels.append(x / np.abs(x).max(0))
         moves = set().union(*there.values(), *(q[1] for v in shut.values() for q in v))
-        self.table = {k: v for k, v in first.table.items() if k in moves}
+        cams = list(self.cams.values()) + [q[0] for v in shut.values() for q in v]
+        for k, (s, n) in first.table.items():                  # what no frame ever shows needs no ray
+            if k not in self.visible and any(self.inside(first.tri[s:s + n], c) for c in cams):
+                self.visible.add(k)
+        self.table = {k: v for k, v in first.table.items() if k in moves and k in self.visible}
         base = {k: first.tri[s:s + n] for k, (s, n) in self.table.items()}
-        self.move_ids = np.concatenate([np.full(n, self.ids.setdefault(k, len(self.ids)), np.int32) for k, (_, n) in self.table.items()]) if self.table else np.zeros(0, np.int32)
-        put = lambda q: np.concatenate([q.get(k, base[k]) for k in base])
+        self.move_ids = np.concatenate([np.full(n, self.number(k), np.int32) for k, (_, n) in self.table.items()]) if self.table else np.zeros(0, np.int32)
+        put = lambda q: np.concatenate([base[k] if k not in q else self.gone(base[k]) if q[k] is None else q[k] for k in base])
         self.poses = {f: (put(q), self.move_ids) for f, q in there.items()} if self.table else {}
+        at = np.cumsum([0] + [n for _, n in self.table.values()])
+        for f, (p, _) in self.poses.items():                   # one copy in memory, not two
+            there[f] = {k: p[at[i]:at[i + 1]] for i, k in enumerate(self.table) if there[f].get(k) is not None} | {k: None for k in there[f] if there[f][k] is None}
         # the search tree is built once and then only stretched: build it with every object unfolded, not shrunk to a point
         wide = lambda t: float(np.ptp(t.reshape(-1, 3), axis=0).sum())
-        best = {k: max([base[k]] + [q[k] for q in list(there.values())[::4] if k in q], key=wide) if k in self.extra or any(k in q and wide(q[k]) == 0 for q in there.values()) else base[k] for k in base}
+        best = {k: max([base[k]] + [q[k] for q in list(there.values())[::4] if q.get(k) is not None], key=wide) if k in self.extra or any(k in q and (q[k] is None or wide(q[k]) == 0) for q in there.values()) else base[k] for k in base}
         self.spread = (np.concatenate(list(best.values())), self.move_ids) if self.table else None
         self.open = {f: ([c for c, _ in v], [put(q) for _, q in v] if self.table else None) for f, v in shut.items()}
-        self.still = self.gather(first, {k: v for k, v in first.table.items() if k not in moves})
-        self.tris = len(first.tri)
+        self.still = self.gather(first, {k: v for k, v in first.table.items() if k not in moves and k in self.visible})
+        self.tris = len(self.move_ids) + len(self.still[1])
+
+    @staticmethod
+    def glows(m):
+        """Steam, light beams: clear except for the light they give. They stay on what is behind them, as painted, out of focus like that."""
+        t = [n.type for n in m.node_tree.nodes if n.type.startswith("BSDF") or n.type == "EMISSION"] if m and m.node_tree else []
+        return set(t) == {"BSDF_TRANSPARENT", "EMISSION"}
+
+    @staticmethod
+    def base(ob, m):
+        co = np.empty(len(ob.data.vertices) * 3, np.float32)
+        ob.data.vertices.foreach_get("co", co)
+        return co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
+
+    def tied(self, key, ob, m, tri):
+        """The faces of the first frame where they are now, or None if the mesh underneath does not lead there."""
+        if key not in self.first.table or self.first.table[key][1] == len(tri) or ob.name_full not in self.under or key[1]:
+            return None
+        ob, was = ob.original, self.under[ob.name_full]
+        if key not in self.bound:
+            ob.data.calc_loop_triangles()
+            ix = np.empty(len(ob.data.loop_triangles) * 3, np.int32)
+            ob.data.loop_triangles.foreach_get("vertices", ix)
+            s, n = self.first.table[key]
+            self.bound[key] = Bound(was, ix, self.first.tri[s:s + n])
+        now = self.base(ob, m)
+        if len(now) != len(was):
+            return None
+        got = self.bound[key].posed(now)
+        box = lambda t: np.array([t.min((0, 1)), t.max((0, 1))])
+        a, b = box(got), box(tri)
+        return got if np.abs(a - b).max() < .02 * (b[1] - b[0]).max() else None
+
+    @staticmethod
+    def inside(tri, c, more=0.):
+        """Whether a box around these triangles may be in the picture, blur included."""
+        a, b = tri.min((0, 1)), tri.max((0, 1))
+        q = np.array([[(a, b)[i >> k & 1][k] for k in range(3)] for i in range(8)], float) - c["eye"]
+        z = q @ c["forward"]
+        if (z <= 1e-4).any():
+            return bool((z > 1e-4).any())
+        for v, shift in ((c["right"], c["shift"][0]), (c["up"], c["shift"][1])):
+            size = np.linalg.norm(v)
+            x, rim = q @ v / (size * size * z) - shift, 1.05 + more + c["lens"] * abs(1 / z.min() - 1 / c["focus"]) / size + c["lens"] / z.min() / size
+            if x.min() > rim or x.max() < -rim:
+                return False
+        return True
+
+    def leave_out(self, moments, cam, more=0.):
+        """Forgets where the objects are that this frame does not show. A moment of an open shutter counts only with the others."""
+        for k in set().union(*moments):
+            if any(k in q and self.inside(q[k], cam, more) for q in moments):
+                self.visible.add(k)
+            else:
+                for q in moments:
+                    q[k] = None
+
+    def number(self, key):
+        return self.ids.setdefault(key, len(self.ids) + (HAIR if key in self.hair else 0))
 
     def look(self, name):
         """What a lamp, material or world is set to now. A script may set the same thing in every frame."""
@@ -213,15 +346,23 @@ class Film:
                         or ob.instance_collection and any(q.name_full in self.follow for q in ob.instance_collection.all_objects))}
                 self.follow |= more
                 grew = bool(more)
-        out, here, first = {}, set(), self.first
+        out, here, first, eye = {}, set(), self.first, np.array(self.S.camera.matrix_world.translation, np.float32)
         for inst in bpy.context.evaluated_depsgraph_get().object_instances:
             ob = inst.object
-            if ob.type not in ft.GEOMETRY or not ob.visible_camera or ob.hide_render:
+            if ob.type not in ft.GEOMETRY | {"CURVES"} or not ob.visible_camera or ob.hide_render or ob.name_full in self.glow:
                 continue
             up = inst.parent.name_full if inst.is_instance and inst.parent else ""
             key = (ob.name_full, up, tuple(inst.persistent_id) if inst.is_instance else ())
             if key in first.table and key not in self.extra and key[0] not in self.follow and up not in self.follow:
                 here.add(key)
+                continue
+            if ob.type == "CURVES":
+                tri = None if key in self.bare else ribbons(ob, np.array(inst.matrix_world, np.float32), eye)
+                if tri is None:
+                    self.bare.add(key)
+                    continue
+                self.hair.add(key)
+                self.place(key, tri, out, here)
                 continue
             me = ob.data if ob.type == "MESH" else ob.to_mesh()
             if me is None or not len(me.polygons):
@@ -239,23 +380,29 @@ class Film:
                 ix = self.corners[shape] = q
             if ob.type != "MESH":
                 ob.to_mesh_clear()
-            n = len(ix) // 3
             m = np.array(inst.matrix_world, np.float32)
             tri = (co.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]).astype(np.float32)[ix].reshape(-1, 3, 3)
-            if key in first.table and first.table[key][1] != n:     # another number of faces: an object of its own
-                key += (n,)
-            if key not in first.table:                              # not there in the first frame
-                first.table[key] = len(first.tri), n
-                first.tri = np.concatenate([first.tri, self.gone(tri)])
-                self.extra.add(key)
-            here.add(key)
-            s, n = first.table[key]
-            if np.abs(tri - first.tri[s:s + n]).max() > 1e-6:
-                out[key] = tri
+            got = self.tied(key, ob, m, tri)
+            self.place(key, tri if got is None else got, out, here)
         for key in first.table.keys() - here - self.extra:
             s, n = first.table[key]
             out[key] = self.gone(first.tri[s:s + n])
         return out
+
+    def place(self, key, tri, out, here):
+        first, n = self.first, len(tri)
+        if key in first.table and first.table[key][1] != n:         # another number of faces: an object of its own
+            if key in self.hair:
+                self.hair.add(key + (n,))
+            key += (n,)
+        if key not in first.table:                                  # not there in the first frame
+            first.table[key] = len(first.tri), n
+            first.tri = np.concatenate([first.tri, self.gone(tri)])
+            self.extra.add(key)
+        here.add(key)
+        s, n = first.table[key]
+        if np.abs(tri - first.tri[s:s + n]).max() > 1e-6:
+            out[key] = tri
 
     @staticmethod
     def gone(tri):
@@ -270,7 +417,7 @@ class Film:
         if not table:
             return np.zeros((0, 3, 3), np.float32), np.zeros(0, np.int32)
         return (np.concatenate([g.tri[s:s + n] for s, n in table.values()]),
-                np.concatenate([np.full(n, self.ids.setdefault(k, len(self.ids)), np.int32) for k, (_, n) in table.items()]))
+                np.concatenate([np.full(n, self.number(k), np.int32) for k, (_, n) in table.items()]))
 
     def camera(self):
         S, dg = self.S, bpy.context.evaluated_depsgraph_get()

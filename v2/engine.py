@@ -11,6 +11,7 @@ import warp as wp
 wp.config.quiet = True
 wp.config.enable_backward = False              # no gradients: half the code to compile
 FAR = 1e7
+HAIR = 1 << 20           # objects numbered from here on are made of strands
 
 
 @wp.struct
@@ -147,6 +148,8 @@ def lookup(V: Views, k: wp.int32, h: Hit, sharp: wp.int32) -> wp.vec4:
     weight = float(0.0)
     clean = int(0)
     slack = 0.004 * s[2] + 1e-4
+    if h.obj >= HAIR:                                              # strands lie loosely over each other
+        slack = 0.03 * s[2]
     lo = wp.vec3(1e9)
     hi = wp.vec3(-1e9)
     for j in range(2):
@@ -412,7 +415,7 @@ def k_hard(obj: wp.array(dtype=wp.int32, ndim=2), inv: wp.array(dtype=wp.float32
 @wp.kernel
 def k_lens(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
            todo: wp.array(dtype=wp.vec2i), first: wp.int32, many: wp.int32, table: wp.array(dtype=wp.float32),
-           acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2)):
+           acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2), soft: wp.array(dtype=wp.float32, ndim=2)):
     t = todo[wp.tid()]
     x = t[0]
     y = t[1]
@@ -420,7 +423,9 @@ def k_lens(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
     e4 = wp.vec4(wp.randf(r), wp.randf(r), wp.randf(r), wp.randf(r))
     a = acc[y, x]
     m = var[y, x]
+    b = soft[y, x]                                                 # blur, in pixels, of the sharpest thing this pixel sees
     if first == 0:
+        b = 1e6
         a = wp.vec4(0.0)
         m = wp.vec3(0.0)
     for i in range(first, first + many):
@@ -433,30 +438,58 @@ def k_lens(s: Scene, c: Cam, V: Views, o: Near, W: wp.int32, H: wp.int32,
         h = trace(s, c.eye + off, d - off / c.focus)
         g = light(V, o, h, 0)
         a += g
+        k = c.coc
+        if h.obj >= 0:
+            k = c.coc * wp.abs(1.0 - c.focus / wp.max(wp.dot(h.p - c.eye, c.forward), 1e-4))
+        b = wp.min(b, k)
         e = tone(wp.vec3(g[0], g[1], g[2]))
         m += wp.vec3(e * g[3], e * e * g[3], 1.0)
     acc[y, x] = a
     var[y, x] = m
+    soft[y, x] = b
+
+
+@wp.func
+def reach(soft: wp.float32) -> wp.float32:
+    """How far a pixel may share its lens rays with its neighbours: a small part of the blur it has anyway."""
+    return wp.min(soft * 0.25, 5.0)
 
 
 @wp.kernel
-def k_more(todo: wp.array(dtype=wp.vec2i), var: wp.array(dtype=wp.vec3, ndim=2), limit: wp.float32, count: wp.array(dtype=wp.int32), more: wp.array(dtype=wp.vec2i)):
+def k_more(todo: wp.array(dtype=wp.vec2i), var: wp.array(dtype=wp.vec3, ndim=2), soft: wp.array(dtype=wp.float32, ndim=2), limit: wp.float32, count: wp.array(dtype=wp.int32), more: wp.array(dtype=wp.vec2i)):
     t = todo[wp.tid()]
     m = var[t[1], t[0]]
     mean = m[0] / m[2]
     v = wp.max(m[1] / m[2] - mean * mean, 0.0) / m[2]
-    if wp.sqrt(v) > limit:
+    if wp.sqrt(v) > limit * wp.max(1.7 * reach(soft[t[1], t[0]]), 1.0):       # k_put is going to average that many
         more[wp.atomic_add(count, 0, 1)] = t
 
 
 @wp.kernel
-def k_put(todo: wp.array(dtype=wp.vec2i), acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2), out: wp.array(dtype=wp.vec4, ndim=2)):
+def k_put(todo: wp.array(dtype=wp.vec2i), acc: wp.array(dtype=wp.vec4, ndim=2), var: wp.array(dtype=wp.vec3, ndim=2), soft: wp.array(dtype=wp.float32, ndim=2), out: wp.array(dtype=wp.vec4, ndim=2)):
+    """The mean of the lens rays. Where everything a pixel sees is far out of focus, its neighbours look at nearly the same through
+    other points of the lens: theirs count too."""
     t = todo[wp.tid()]
-    a = acc[t[1], t[0]]
+    x = t[0]
+    y = t[1]
+    a = acc[y, x] / var[y, x][2]
+    r = reach(soft[y, x])
+    n = int(r)
+    w = float(1.0)
+    for j in range(-n, n + 1):
+        for i in range(-n, n + 1):
+            p = y + j
+            q = x + i
+            d = wp.sqrt(float(i * i + j * j))
+            if (i == 0 and j == 0) or p < 0 or q < 0 or p >= acc.shape[0] or q >= acc.shape[1] or d > r:
+                continue
+            if reach(soft[p, q]) >= d:                             # it would ask this one as well
+                a += acc[p, q] / var[p, q][2]
+                w += 1.0
     if a[3] > 0.0:
-        out[t[1], t[0]] = wp.vec4(a[0] / a[3], a[1] / a[3], a[2] / a[3], a[3] / var[t[1], t[0]][2])
+        out[y, x] = wp.vec4(a[0] / a[3], a[1] / a[3], a[2] / a[3], a[3] / w)
     else:
-        out[t[1], t[0]] = wp.vec4(0.0)
+        out[y, x] = wp.vec4(0.0)
 
 
 @wp.kernel
@@ -535,7 +568,9 @@ def k_need(s: Scene, c: Cam, V: Views, i: wp.int32, j: wp.int32, W: wp.int32, H:
     a = lookup(V, i, h, 0)
     b = lookup(V, j, h, 0)
     r = wp.vec4(0.0, 0.0, 0.0, float(h.moves))
-    if a[3] > 0.5 and b[3] > 0.5:
+    if h.obj >= HAIR:                                              # another strand each time: they always disagree
+        r[2] = 0.0
+    elif a[3] > 0.5 and b[3] > 0.5:
         m = 0.0
         for k in range(3):
             m = wp.max(m, wp.abs(wp.sqrt(wp.clamp(a[k] * gain, 0.0, 1.0)) - wp.sqrt(wp.clamp(b[k] * gain, 0.0, 1.0))))
@@ -603,7 +638,7 @@ class Engine:
         z = lambda t, *s: wp.zeros(s or (H, W), dtype=t, device=self.d)
         self.out, self.tmp, self.acc, self.var = z(wp.vec4), z(wp.vec4), z(wp.vec4), z(wp.vec3)
         self.obj, self.inv, self.tiles = z(wp.int32), z(wp.float32), z(wp.float32, (H + 15) // 16, (W + 15) // 16)
-        self.nrm = z(wp.vec3)
+        self.nrm, self.soft = z(wp.vec3), z(wp.float32)
         self.todo, self.more, self.count = z(wp.vec2i, H * W), z(wp.vec2i, H * W), z(wp.int32, 1)
         self.byte = z(wp.uint8, H, W, 3)
 
@@ -711,7 +746,7 @@ class Engine:
     def lens_rays(self, V, a, cam, todo, n, first, many, shutter):
         """Rays first..first+many for n pixels, spread over the moments the shutter is open."""
         if not shutter:
-            wp.launch(k_lens, n, a + [todo, first, many, self.table, self.acc, self.var], device=self.d)
+            wp.launch(k_lens, n, a + [todo, first, many, self.table, self.acc, self.var, self.soft], device=self.d)
             return
         cams, points, moments = shutter
         k = -(-many // moments)
@@ -722,7 +757,7 @@ class Engine:
             if points:
                 wp.launch(k_between, len(points[0]), [points[i], points[i + 1], t - i, self.m1.points], device=self.d)
                 self.m1.refit()
-            wp.launch(k_lens, n, a[:1] + [c] + a[2:] + [todo, first + m * k, k, self.table, self.acc, self.var], device=self.d)
+            wp.launch(k_lens, n, a[:1] + [c] + a[2:] + [todo, first + m * k, k, self.table, self.acc, self.var, self.soft], device=self.d)
 
     def frame(self, V, cam, times, now, first=8, most=32, limit=.004, blur=.35, shutter=None):
         """One output frame, linear light, left in GPU memory. Returns how many pixels needed how many lens rays.
@@ -747,13 +782,14 @@ class Engine:
         n = int(self.count.numpy()[0])
         m = 0
         if n:
+            self.soft.zero_()
             self.lens_rays(V, a, cam, self.todo, n, 0, first, shutter)
             self.count.zero_()
-            wp.launch(k_more, n, [self.todo, self.var, limit, self.count, self.more], device=d)
+            wp.launch(k_more, n, [self.todo, self.var, self.soft, limit, self.count, self.more], device=d)
             m = int(self.count.numpy()[0])
             if m:
                 self.lens_rays(V, a, cam, self.more, m, first if not shutter else -(-first // self.moments) * self.moments, most - first, shutter)
-            wp.launch(k_put, n, [self.todo, self.acc, self.var, self.out], device=d)
+            wp.launch(k_put, n, [self.todo, self.acc, self.var, self.soft, self.out], device=d)
         self.count.zero_()
         wp.launch(k_doubt, (H, W), [self.out, self.count], device=d)
         self.doubt = int(self.count.numpy()[0])                # pixels nobody could answer

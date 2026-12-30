@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """V2 against plain Cycles in the same time on a scene that a script builds, on the graphics card. One job per process, so that a tour can stop between jobs:
-blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), auto, cyc (plain Cycles as auto would do it), plainq, plain (needs v2), ref (512 samples, 6 frames), compare (needs the others)
-Files: OUT/SCENE/MODE-RUN/0001.bmp or .npy and OUT/SCENE/MODE-RUN.json. PACKAGE holds mekan.py, plan.json and tarif/SCENE.json."""
+blender -b -P film.py -- PACKAGE SCENE MODE OUT FIRST LAST WIDTH [RUN]     MODE: v2, v2q (quick settings), auto, cyc (plain Cycles as auto would do it), plainq, plain (needs v2), own, ref (512 samples, 6 frames), compare (needs the others)
+Files: OUT/SCENE/MODE-RUN/0001.bmp or .npy and OUT/SCENE/MODE-RUN.json. PACKAGE holds mekan.py, plan.json and tarif/SCENE.json, or cal.py, vapur.blend and SCENE.npz (wide pictures, characters with hair). There, own is the setting that film is made with."""
 import json, os, sys, time
 import bpy, numpy as np
 argv = sys.argv[sys.argv.index("--") + 1:]; has, scene, mode, out = argv[:4]; a, b, width = map(int, argv[4:7]); run = int(argv[7]) if len(argv) > 7 else 0
@@ -18,7 +18,19 @@ def card():
         d.use = d.type == "OPTIX"
 
 
+def ferry():
+    import runpy
+    sys.argv = ["film.py", f"{has}/vapur.blend", "--", "--klip", f"{has}/{scene}.npz"]; bpy.ops.wm.open_mainfile(filepath=sys.argv[1])
+    m = runpy.run_path(f"{has}/cal.py", run_name="cal"); m["isik"](); S = bpy.context.scene; C, r = S.cycles, S.render; r.engine = "CYCLES"
+    if not os.environ.get("FILM_CPU"):
+        card(); C.device = "GPU"; C.denoising_use_gpu = True
+    r.resolution_x, r.resolution_y, r.resolution_percentage = width, width * 9 // 16, 100; C.use_denoising = True; C.denoiser = "OPENIMAGEDENOISE"; r.use_persistent_data = True
+    C.use_adaptive_sampling, C.adaptive_threshold = mode == "own", .03; C.samples, C.seed = 40, run * 100; return S, m["kare"]
+
+
 def setup():
+    if os.path.exists(f"{has}/cal.py"):
+        return ferry()
     os.chdir(has); sys.path.insert(0, has); import mekan; sys.path.insert(0, mekan.KUT); import tarif as TR, tanim as T, motor
     mekan.kaydet(); t = TR.oku(f"{has}/tarif/{scene}.json", f"{has}/plan.json", scene); motor.hazirla(T.MEKAN[t.mekan["ad"]]["sis"], t.fps, False)
     s = motor.Sahne(t); s.ayarla(width, SAMPLES, False); S = s.kit.S; C = S.cycles
@@ -67,7 +79,9 @@ def one(f, spp, path):
     S.render.filepath = path; bpy.ops.render.render(write_still=True, scene=S.name); return time.time() - q
 
 
-if mode == "ref":
+if mode == "own":
+    T = [one(f, 40, f"{name}/{f:04d}.bmp") for f in range(a, b + 1)]; json.dump(dict(spp=40, total=sum(T), frames=T), open(name + ".json", "w"))
+elif mode == "ref":
     n = b - a; T = [one(f, REF, f"{name}/{f:04d}.bmp") for f in sorted({a + round(n * x) + d for x in (.2, .5, .8) for d in (0, 1)})]
     json.dump(dict(samples=REF, frames=T), open(name + ".json", "w"))
 else:   # samples a frame that take as long as the median V2 run; plainq: as the quick settings
