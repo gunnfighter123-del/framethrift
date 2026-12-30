@@ -19,8 +19,9 @@ import numpy as np
 from mathutils import Vector
 
 VERSION = "1.3.1"
-CELL = 8            # repair granularity, pixels
-PAD = 8             # extra border path traced around a repair: hides the seam and feeds the denoiser
+CELL = 8            # what is judged as a whole, pixels
+FINE = 4            # granularity of the mask, pixels
+PAD = int(os.environ.get("PAYI","4"))             # extra border path traced around a repair: hides the seam and feeds the denoiser
 BLUR = 2            # how far depth of field may smear the edge of the camera mask, pixels
 GEOMETRY = {"MESH", "CURVE", "SURFACE", "FONT", "META"}
 
@@ -302,6 +303,20 @@ def sheet(co, k):
     return me
 
 
+def strips(on):
+    """Cover the set cells with few rectangles: runs in a row, joined with equal runs in the rows below.
+    Returns left, top, right and bottom."""
+    d = np.diff(np.pad(on, ((0, 0), (1, 1))).astype(np.int8), axis=1)
+    (y, x), x2 = np.nonzero(d > 0), np.nonzero(d < 0)[1]
+    o = np.lexsort((y, x2, x))
+    x, x2, y = x[o], x2[o], y[o]
+    new = np.ones(len(x), bool)
+    new[1:] = (x[1:] != x[:-1]) | (x2[1:] != x2[:-1]) | (y[1:] != y[:-1] + 1)
+    first = np.flatnonzero(new)
+    last = np.append(first[1:], len(x)) - 1 if len(x) else first
+    return x[first], y[first], x2[first], y[last] + 1
+
+
 def raster(tri, M, W, H):
     tri, M = np.ascontiguousarray(tri, np.float32), np.ascontiguousarray(M, np.float32)
     i, u, v = np.empty((H, W), np.int64), np.empty((H, W), np.float32), np.empty((H, W), np.float32)
@@ -542,8 +557,8 @@ class Renderer:
         M = self.camera().astype(np.float64)
         cam = self.S.camera.evaluated_get(bpy.context.evaluated_depsgraph_get()).matrix_world.normalized()
         z = M @ np.array([*(cam @ Vector((0, 0, -self.mask_depth()))), 1])
-        y, x = np.nonzero(~cells)
-        x, y = (np.stack(q, 1).ravel() * CELL for q in ((x, x + 1, x + 1, x), (y, y, y + 1, y + 1)))
+        x, y, x2, y2 = strips(~cells)
+        x, y = (np.stack(q, 1).ravel() * FINE for q in ((x, x2, x2, x), (y, y, y2, y2)))
         co = np.stack([x / self.W * 2 - 1, 1 - y / self.H * 2, np.full(len(x), z[2] / z[3]), np.ones(len(x))], 1) @ np.linalg.inv(M).T
         me = sheet(self.place(co[:, :3] / co[:, 3:]), 4)
         me.materials.append(self.black)
@@ -556,11 +571,13 @@ class Renderer:
         ys, xs = np.flatnonzero(cells.any(1)), np.flatnonzero(cells.any(0))
         if len(ys):
             r.use_border = True
-            r.border_min_x, r.border_max_x = xs[0] * CELL / self.W, min(1, (xs[-1] + 1) * CELL / self.W)
-            r.border_min_y, r.border_max_y = max(0, 1 - (ys[-1] + 1) * CELL / self.H), 1 - ys[0] * CELL / self.H
+            r.border_min_x, r.border_max_x = xs[0] * FINE / self.W, min(1, (xs[-1] + 1) * FINE / self.W)
+            r.border_min_y, r.border_max_y = max(0, 1 - (ys[-1] + 1) * FINE / self.H), 1 - ys[0] * FINE / self.H
         c = self.S.cycles
         old = c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples
-        if self.S.cycles.device == "GPU" and cells.mean() < .2:
+        # Cycles does not start to look before this many samples, so with few samples adaptive sampling never happens
+        first = c.adaptive_min_samples or math.ceil(16 / max(c.adaptive_threshold, 1e-4) ** .3)
+        if not c.use_adaptive_sampling or first >= c.samples or c.device == "GPU" and cells.mean() < .2:
             # adaptive sampling drops the black pixels after a sample or two; with this threshold the others get all of theirs
             c.use_adaptive_sampling, c.adaptive_threshold, c.adaptive_min_samples = True, 1e-5, 1
         px = self._run(self.S)
@@ -1051,14 +1068,16 @@ def judge(d, doubt, limit, enlarge):
 
 
 def opened(bad):
-    """Cells to path trace: the bad ones and their padding."""
-    return spread(bad.astype(np.float32), math.ceil(PAD / CELL)) > 0
+    """Squares of the mask to path trace: the bad cells and their padding."""
+    k = CELL // FINE
+    return spread(np.kron(bad, np.ones((k, k), np.float32)), math.ceil(PAD / FINE)) > 0
 
 
 def weight(bad, H, W):
     """1 on bad cells, fading out before the edge of the padding, where the mask may have bled in."""
     m = np.kron(bad, np.ones((CELL, CELL), np.float32))[:H, :W].astype(np.float32)
-    return box_blur(spread(m, 3), 2)
+    r = max(1, PAD // 4)
+    return box_blur(spread(m, PAD - BLUR - r - 1 + (PAD < 8)), r)
 
 
 # ---------------------------------------------------------------- driver
@@ -1253,7 +1272,7 @@ class Job:
         """What a repair costs before the first useful pixel, relative to a full frame."""
         self.R.seek(F.f)
         t = time.time()
-        self.timed("repair", self.R.masked, np.zeros((math.ceil(self.R.H / CELL), math.ceil(self.R.W / CELL)), bool))
+        self.timed("repair", self.R.masked, opened(np.zeros((math.ceil(self.R.H / CELL), math.ceil(self.R.W / CELL)), bool)))
         self.overhead = min(.9, (time.time() - t) / self.t_full)
 
     def combine(self, F, A, B):

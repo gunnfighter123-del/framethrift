@@ -21,8 +21,18 @@ class Core(unittest.TestCase):
             full = lambda c: np.kron(c, np.ones((ft.CELL, ft.CELL), bool))[:356, :640]
             m = ft.weight(bad, 356, 640)
             self.assertTrue((m[full(bad)] > .999).all())
-            closed = ft.spread((~full(ft.opened(bad))).astype(np.float32), ft.BLUR) > 0
+            on = np.kron(ft.opened(bad), np.ones((ft.FINE, ft.FINE), bool))[:356, :640]
+            closed = ft.spread((~on).astype(np.float32), ft.BLUR) > 0
             self.assertTrue((m[closed & ~full(bad)] < 1e-6).all())
+
+    def test_strips_cover_every_closed_square_once(self):
+        rng = np.random.default_rng(6)
+        for share in (0, .02, .5, 1):
+            on = rng.random((30, 50)) < share
+            n = np.zeros(on.shape, int)
+            for x, y, x2, y2 in zip(*ft.strips(on)):
+                n[y:y2, x:x2] += 1
+            np.testing.assert_array_equal(n, on)
 
     def test_light_of_one_key_frame_is_corrected_by_the_small_render(self):
         rng = np.random.default_rng(5)
