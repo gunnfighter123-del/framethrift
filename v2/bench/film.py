@@ -107,7 +107,7 @@ if mode in ("v2", "auto", "v2q", "cyc", "v2half", "v2share", "gather2", "gather4
     sys.path[:0] = [REPO, REPO + "/v2"]; import render
     render.T0 = time.time()
     render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", dict(auto="auto", cyc="cycles", gather2="gather", gather4="gather", gather4x="gather", gather8x="gather").get(mode, "v2")]
-                + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else ["--samples", str(max(4, OWN[0] // 2))] + ["--share"] * (mode == "v2share") if mode in ("v2half", "v2share") else ["--samples", str(OWN[0] * (3 if mode[-1] == "x" else 1)), "--every", mode[6]] + ["--reach", "24"] * (mode[6] == "8") if mode[:6] == "gather" else []), seek)
+                + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else ["--samples", str(max(4, OWN[0] // 2))] + ["--share"] * (mode == "v2share") if mode in ("v2half", "v2share") else ["--samples", str(OWN[0] * (3 if mode[-1] == "x" else 1)), "--every", mode[6]] + ["--reach", "24"] * (mode[6] == "8") if mode[:6] == "gather" else []) + os.environ.get("FILM_MORE", "").split(), seek)
     sys.exit()
 os.makedirs(name, exist_ok=True); im = S.render.image_settings; im.file_format, im.color_mode, im.color_depth = "BMP", "RGB", "8"   # uncompressed like the raw frames of V2
 

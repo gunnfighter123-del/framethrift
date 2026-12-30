@@ -599,6 +599,46 @@ def lum(c: wp.vec3) -> wp.float32:
     return c[0] * 0.3 + c[1] * 0.6 + c[2] * 0.1 + 0.002
 
 
+@wp.func
+def pixel(c: Cam, p: wp.vec3, W: wp.int32, H: wp.int32) -> wp.vec2:
+    s = screen(c, p)
+    return wp.vec2((s[0] * 0.5 + 0.5) * float(W), (0.5 - s[1] * 0.5) * float(H))
+
+
+@wp.kernel
+def k_mix(V: Views, i: wp.int32, coc: wp.float32, least: wp.float32, reach: wp.float32, taps: wp.int32, other: wp.array(dtype=wp.vec2i, ndim=2), mix: wp.array(dtype=wp.vec2, ndim=2)):
+    """Where the lens mixes two surfaces into a pixel, one before the other: a pixel that shows the other one, how much of it there is (1: all over, 0: just
+    touches), and the blur radius of the one in front. coc: that of a point at infinity, in pixels of this picture;
+    least: how far the pixel filter alone reaches."""
+    y, x = wp.tid()
+    H = V.obj.shape[1]
+    W = V.obj.shape[2]
+    z = V.z[i, y, x]
+    if V.obj[i, y, x] < 0:
+        z = FAR
+    focus = V.cam[i].focus
+    best = float(0.0)
+    for k in range(taps):
+        d = wp.sqrt((float(k) + 0.5) / float(taps)) * reach
+        a = float(k) * 2.399963
+        b1 = x + int(wp.round(wp.cos(a) * d))
+        a1 = y + int(wp.round(wp.sin(a) * d))
+        if a1 < 0 or b1 < 0 or a1 >= H or b1 >= W:
+            continue
+        z2 = V.z[i, a1, b1]
+        if V.obj[i, a1, b1] < 0:
+            z2 = FAR
+        near = wp.min(z, z2)
+        if near > 0.95 * wp.max(z, z2):
+            continue
+        blur = wp.max(coc * wp.abs(1.0 - focus / wp.max(near, 1e-4)), least)
+        m = 1.0 - d / blur
+        if m > best:
+            best = m
+            other[y, x] = wp.vec2i(a1, b1)
+            mix[y, x] = wp.vec2(m, blur)
+
+
 @wp.kernel
 def k_expect(V: Views, i: wp.int32, k: wp.int32, w: wp.float32, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
              ref: wp.array(dtype=wp.vec2, ndim=2)):
@@ -625,6 +665,7 @@ def k_expect(V: Views, i: wp.int32, k: wp.int32, w: wp.float32, tri: wp.array(dt
 @wp.kernel
 def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.float32, pose: wp.float32, trust: wp.float32, ref: wp.array(dtype=wp.vec2, ndim=2), tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
              raw: wp.array(dtype=wp.vec3h, ndim=2), albedo: wp.array(dtype=wp.vec3h, ndim=2), normal: wp.array(dtype=wp.vec3h, ndim=2),
+             other: wp.array(dtype=wp.vec2i, ndim=2), mix: wp.array(dtype=wp.vec2, ndim=2), mix2: wp.array(dtype=wp.vec2, ndim=2),
              rgb: wp.array(dtype=wp.vec4, ndim=2), alb: wp.array(dtype=wp.vec4, ndim=2), nor: wp.array(dtype=wp.vec4, ndim=2),
              rgb2: wp.array(dtype=wp.vec4, ndim=2), alb2: wp.array(dtype=wp.vec4, ndim=2), nor2: wp.array(dtype=wp.vec4, ndim=2)):
     """Adds to frame i the samples rendered frame k has where the same surface point was then. What the lens blurs is found by the point in the middle:
@@ -652,7 +693,17 @@ def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.flo
     w = many
     if pose > 0.0:
         w = many / (1.0 + (turn / pose) * (turn / pose))
-    if fx == xi and fy == yi:
+    clean = 1
+    if many > 0.0:                                             # at edges and out of focus two surfaces share a pixel: they must not have moved against each other
+        if mix[y, x][0] > 0.0:
+            u = other[y, x]
+            e = carried(V, k, V.obj[i, u[0], u[1]], tri[u[0], u[1]], uv[u[0], u[1]], nrm[u[0], u[1]], away[u[0], u[1]])
+            t = pixel(c, wp.vec3(e[0], e[1], e[2]), W, H) - pixel(c, p, W, H) - wp.vec2(float(u[1] - x), float(u[0] - y))
+            j2 = wp.length(t) / (0.05 * mix[y, x][1] + 0.25)
+            w = wp.max(w / (1.0 + j2 * j2), many * 0.001)
+        if mix2[yi, xi][0] > mix[y, x][0] + 0.25:              # something in front reaches into that pixel, but not into this one
+            clean = 0
+    if fx == xi and fy == yi and clean == 1:
         if same(V, k, c, yi, xi, obj, p, far) == 1:
             g = half(raw[yi, xi])
             h = half(albedo[yi, xi])
@@ -677,6 +728,8 @@ def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.flo
                 w2 = 0.001
             if same(V, k, c, a1, b1, obj, p, far) == 1:
                 w2 = w / (1.0 + float(j * j + q * q))
+                if mix2[a1, b1][0] > mix[y, x][0] + 0.25:
+                    w2 = w2 * 0.01
             if w2 > 0.0:
                 g = half(raw[a1, b1])
                 h = half(albedo[a1, b1])
@@ -1363,22 +1416,36 @@ class Engine:
         P = self.picture(self.cam(cam))
         wp.launch(k_wide, P.obj.shape, [self.S, self.cam(cam), V, self.near([0.], 0.), self.W, self.H, P, self.tiles], device=self.d)
 
+    def mixed(self, V, i, taps=48):
+        """See k_mix. For recorded picture i of any size."""
+        H, W = V.obj.shape[1:]
+        other, mix = wp.zeros((H, W), dtype=wp.vec2i, device=self.d), wp.zeros((H, W), dtype=wp.vec2, device=self.d)
+        c = V.cam[i:i + 1].numpy()[0]
+        coc, z, least = float(c["coc"]) * W / self.W, V.z[i].numpy(), 1.5 * W / self.W
+        z, reach = z[V.obj[i].numpy() >= 0], least
+        if coc > 0 and len(z):
+            reach = max(least, min(coc * max(abs(1 - float(c["focus"]) / max(float(q), 1e-4)) for q in (np.percentile(z, .1), z.max())), W / 12))
+        if reach >= 1:                                         # else a small picture that cannot show it
+            wp.launch(k_mix, (H, W), [V, i, coc, least, reach, taps, other, mix], device=self.d)
+        return other, mix
+
     def upload(self, x):
         return wp.array(np.ascontiguousarray(np.nan_to_num(x), np.float16), dtype=wp.vec3h, device=self.d)
 
     def spots(self, V, i):
-        """The triangle every pixel of recorded picture i shows, two times its number and one more if it moves, below 0 for none."""
+        """The triangle every pixel of recorded picture i shows, two times its number and one more if it moves, below 0 for none, and where."""
         H, W = V.obj.shape[1:]
         z = lambda t: wp.zeros((H, W), dtype=t, device=self.d)
-        tri = z(wp.int32)
+        tri, at = z(wp.int32), z(wp.vec3)
         tri.fill_(-2)
-        wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, z(wp.vec2), z(wp.vec3), z(wp.vec3)], device=self.d)
-        return tri.numpy()
+        wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, z(wp.vec2), z(wp.vec3), at], device=self.d)
+        tri = tri.numpy()
+        return np.where(V.obj[i].numpy() < 0, -2, tri), at.numpy()
 
-    def gathered(self, V, i, frames, raw, pose=.05, trust=.5, expect=()):
+    def gathered(self, V, i, frames, raw, pose=.05, trust=.5, expect=(), lamps={}):
         """The frame posed now, put together from the raw samples of `frames`: number of a recorded picture -> its samples. raw: number -> its picture, albedo
         and normal, uploaded. i is the place in V this frame may use. expect: (number, weight) of the pictures whose denoised light in V.rgb says what this
-        frame should look like. Returns the three for the denoiser and how many samples a pixel has on average."""
+        frame should look like. lamps: number -> how far the lamps have moved since. Returns the three for the denoiser and how many samples a pixel has on average."""
         H, W = V.obj.shape[1:]
         z = lambda t: wp.zeros((H, W), dtype=t, device=self.d)
         tri, uv, nrm, away = z(wp.int32), z(wp.vec2), z(wp.vec3), z(wp.vec3)
@@ -1386,11 +1453,13 @@ class Engine:
         sums, ref = [z(wp.vec4) for _ in range(6)], z(wp.vec2)
         for k, w in expect:
             wp.launch(k_expect, (H, W), [V, i, k, float(w), tri, uv, nrm, away, ref], device=self.d)
+        other, mix = self.mixed(V, i)
         for k, many in frames.items():
             far = 0.
             if self.S.has_move:
-                far = float(np.median(np.linalg.norm(wp.clone(V.moving[k][::97]).numpy() - wp.clone(V.moving[i][::97]).numpy(), axis=1))) / (self.size * 33)
-            wp.launch(k_gather, (H, W), [V, i, k, float(many), far, pose, trust, ref, tri, uv, nrm, away, *raw[k], *sums], device=self.d)
+                far = wp.clone(V.moving[i][::97]).numpy() - wp.clone(V.moving[k][::97]).numpy()
+                far = min(float(np.median(np.linalg.norm(far - x, axis=1))) for x in (0., lamps.get(k, 0.))) / (self.size * 33)
+            wp.launch(k_gather, (H, W), [V, i, k, float(many), far, pose, trust, ref, tri, uv, nrm, away, *raw[k][:3], other, mix, raw[k][3], *sums], device=self.d)
         out = [z(wp.vec3) for _ in range(3)]
         for q in range(3):
             wp.launch(k_gathered, (H, W), [sums[q], sums[q + 3], out[q]], device=self.d)

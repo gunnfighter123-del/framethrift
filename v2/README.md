@@ -249,20 +249,24 @@ Tried without gain: every frame with 2 samples, gathered over up to 49 frames al
 
 ## Frames that lend their samples: `--method gather`
 
-Cycles renders some frames as the file asks for them, lens and all, with few samples and no denoiser. Every frame of the film is put together from the raw samples of the rendered frames up to `--reach` away, found by triangle and place on it, and denoised once. No views, no lens rays. Which frames are rendered, and with how many samples, follows from how far the surfaces in the picture turn. `--samples` is what a frame has in the end, most of it lent. Where a light or a material changes, nothing is lent and every frame is rendered.
+Cycles renders some frames as the file asks for them, lens and all, with few samples and no denoiser. Every frame of the film is put together from the raw samples of the rendered frames up to `--reach` away, found by triangle and place on it, and denoised once. No views, no lens rays. Which frames are rendered, and with how many samples, follows from how far the surfaces in the picture turn. `--samples` is what a frame has in the end, most of it lent. Lamps that only move with somebody are fine; where a light or a material changes in another way, or where more than two thirds of the frames would have to be rendered, nothing is lent and every frame gets the file's own samples.
 
-Five shots of the ferry film's third part, 480x270, 25 frames, cloud CPU, one run each, against 128 samples. "Gather" is `--samples` at three times the film's own setting, `--every 4`. The times are not equal, so read both columns.
+A frame is also rendered where some small part of it, an eyelid, has turned away from every frame that could lend (`--blink`). Edges, and surfaces the lens blurs together, lend only while the two surfaces have not moved against each other: without this a post beside a walking camera left copies of its outline on the sea (shot 41: 30.4 dB in the worst frame, 35.5 with it).
+
+Five shots of the ferry film's third part, 480x270, 25 frames, cloud CPU, one run each, against 128 samples. "Gather" is `--samples` at three times the film's own setting, `--every 4`. Neither the times nor the samples are equal, so this shows what is possible, not a gain at equal time. That is for the card to say.
 
 | Shot | Cycles dB / s | V2 dB / s | Gather dB / s | Samples Cycles renders per frame: Cycles, gather |
 |---|---|---|---|---|
-| 52 | 37.84 / 192 | 38.63 / 235 | 39.47 / 107 | 10, 6.3 |
-| 53 | 38.89 / 37 | 41.27 / 30 | 42.07 / 31 | 4, 5.2 |
-| 35 | 37.43 / 355 | 38.66 / 215 | 38.25 / 166 | 18, 7.7 |
-| 38, a turning wheel | 37.30 / 87 | 34.76 / 247 | 35.74 / 88 | 18, 7.7 |
-| 41, changing lights | 36.19 / 138 | 37.18 / 119 | 43.06 / 210, nothing lent | 2, 48 |
+| 52 | 37.84 / 192 | 38.63 / 235 | 39.52 / 113 | 10, 6.4 |
+| 53 | 38.89 / 37 | 41.27 / 30 | 42.07 / 48 | 4, 5.2 |
+| 35 | 37.43 / 355 | 38.66 / 215 | 38.06 / 159 | 18, 7.8 |
+| 38, a turning wheel | 37.30 / 87 | 34.76 / 247 | 37.44 / 105, nothing lent | 18, 20 |
+| 41, a walking camera | 36.19 / 138 | 37.18 / 119 | 41.65 / 158, nothing lent | 2, 16 |
 
-Shot 41 is no win of the method: it got 48 samples where the others got 2.
-Flicker is higher than with V2 in shots 52, 53 and 35 (1.02, 1.21, 1.91 against .90, 1.00, 1.48) and lower than with Cycles.
+In 38 and 41 the method gains nothing: these are plain frames with the film's samples. When 41 did lend, with 4.7 samples per frame, it got 36.58.
+Flicker in 52, 53 and 35 is higher than with V2 (1.07, 1.21, 1.96 against .90, 1.00, 1.48) and lower than with Cycles (1.15, 1.39, 2.14).
+
+`--every 8 --reach 24` renders fewer frames for less quality: 53 with 2.9 samples 40.08 dB, 52 with 3.5 samples 39.14, 35 with 4.2 samples 37.42.
 
 ## Not handled
 

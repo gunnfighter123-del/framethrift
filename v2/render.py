@@ -1108,26 +1108,65 @@ def passes(E, film, f):
     return q
 
 
-def restless(film, E, thin=8):
-    """What the picture shows of the moving surfaces: turns(p, q), for a thinned out grid of the pixels of frame p, says how far each one's surface has turned
-    at frame q, in radians, and how many of the other pixels show what stands still. Only surfaces in the picture count, each by its size there."""
-    F, W, H = film.all, E.W // thin, E.H // thin
-    V, tris = E.allot(1, len(film.poses[F[0]][0]) * 3, size=(W, H)), []
+def walking(film):
+    """Lamps that only move, as those that go with a character do: frame -> where they are on average. None if light changes in another way, too."""
+    q = [film.state.get(n, {}) for n in film.lit]
+    if not q or not all(n in film.S.objects for n in film.lit) or any(len(v) < len(film.all) or len({x[4:] for x in v.values()}) > 1 for v in q):
+        return None
+    return {f: np.mean([[row[3] for row in v[f][:3]] for v in q], 0) for f in film.all}
+
+
+def restless(film, E, thin=None, lamps=None, pose=.05):
+    """What changes in the picture: turns(p, q), for a thinned out grid of the pixels of frame p, says how far each one's surface has turned at frame q, in
+    radians, and how many of the other pixels show what stands still. Only surfaces in the picture count, each by its size there. Two surfaces the lens
+    mixes in a pixel count as turned when they have moved against each other, see k_gather."""
+    thin = thin or max(1, E.W // 240)
+    F, W, H, moves = film.all, E.W // thin, E.H // thin, bool(film.table)
+    V, seen = E.allot(1, len(film.poses[F[0]][0]) * 3 if moves else 0, size=(W, H)), []
     for f in F:
-        E.pose(film.poses[f][0])
+        if moves:
+            E.pose(film.poses[f][0])
         E.record(V, 0, film.cams[f])
-        t = E.spots(V, 0)
-        tris.append(t[t % 2 == 1] // 2)
-    use, at = np.unique(np.concatenate(tris)), []
-    for f in F:
+        t, x = E.spots(V, 0)
+        other, mix = (q.numpy() for q in E.mixed(V, 0))
+        x = np.where(t[..., None] < 0, film.cams[f]["eye"] + x * 1e6, x)
+        mixed = mix[..., 0] > 0
+        at = np.nonzero(mixed | (t % 2 == 1))
+        o = other[at]
+        o = np.where(mixed[at][:, None], o, np.stack(at, 1))
+        o = o[:, 0], o[:, 1]
+        seen.append((t[at], x[at], t[o], x[o], mix[at][:, 1] * thin, W * H - len(at[0])))
+    use, at = np.unique(np.concatenate([q[q % 2 == 1] // 2 for v in seen for q in (v[0], v[2])])), []
+    for f in F if len(use) else ():
         t = film.poses[f][0][use]
         n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
         at.append(((n / np.maximum(np.linalg.norm(n, axis=1, keepdims=True), 1e-20)).astype(np.float32), t.mean(1), film.poses[f][0][::97, 0].copy()))
-    tris = [np.searchsorted(use, t) for t in tris]
+
+    def pixel(f, x):
+        c = film.cams[f]
+        x = x - np.asarray(c["eye"])
+        z, r, u = np.maximum(x @ np.asarray(c["forward"]), 1e-5), np.asarray(c["right"]), np.asarray(c["up"])
+        return np.stack([x @ r / (r @ r) / z * E.W / 2, -(x @ u) / (u @ u) / z * E.H / 2], 1)
 
     def turns(p, q):
-        k, moved = tris[p], float(np.median(np.linalg.norm(at[p][2] - at[q][2], axis=1))) / (E.size * 33)      # as in gathered()
-        return np.arccos(np.clip(np.abs((at[p][0][k] * at[q][0][k]).sum(1)), 0, 1)) + moved, W * H - len(k)
+        t, x, t2, x2, blur, rest = seen[p]
+        out = np.zeros(len(t))
+        if len(use):
+            moved = at[p][2] - at[q][2]
+            moved = min(float(np.median(np.linalg.norm(moved - x, axis=1))) for x in ([0.] if not lamps else [0., lamps[F[p]] - lamps[F[q]]])) / (E.size * 33)     # as in gathered()
+            go = t % 2 == 1
+            k = np.searchsorted(use, t[go] // 2)
+            out[go] = np.arccos(np.clip(np.abs((at[p][0][k] * at[q][0][k]).sum(1)), 0, 1)) + moved
+        m = np.nonzero(blur > 0)[0]
+        if len(m) and p != q:
+            def step(t, x):
+                y, go = x.copy(), t % 2 == 1
+                if go.any():
+                    k = np.searchsorted(use, t[go] // 2)
+                    y[go] += at[q][1][k] - at[p][1][k]
+                return pixel(F[q], y) - pixel(F[p], x)
+            out[m] = np.hypot(out[m], np.linalg.norm(step(t[m], x[m]) - step(t2[m], x2[m]), axis=1) / (.05 * blur[m] + .25) * pose)
+        return out, rest
     return turns
 
 
@@ -1150,12 +1189,25 @@ def drawn_frames(F, turns, a, target):
             got = got + 1 / (1 + (t / a.pose) ** 2 if a.pose > 0 else np.ones_like(t))
         return float((np.sum(1 / got) if len(t) else 0) + rest / len(near)) / (len(t) + rest)
 
-    i = [0]
-    while i[-1] < len(F) - 1:
-        j = i[-1] + 1
-        while j < len(F) - 1 and j - i[-1] < a.every and fast(i[-1], j + 1) <= a.pose / 2:
-            j += 1
-        i.append(j)
+    def lost(p, i):                                            # share of the picture nobody can lend samples to: a blink is small, but looked at
+        t = np.min([turns(p, q)[0] for q in i if abs(p - q) <= a.reach], axis=0)
+        return float((t > a.blink).sum()) / (len(t) + turns(p, p)[1])
+
+    def walk(every):
+        i = [0]
+        while i[-1] < len(F) - 1:
+            j = i[-1] + 1
+            while j < len(F) - 1 and j - i[-1] < every and fast(i[-1], j + 1) <= a.pose / 2:
+                j += 1
+            i.append(j)
+        if turns and a.blink > 0:
+            i = sorted({*i, *(q for p in range(len(F)) if p not in i and lost(p, i) >= 2e-4 for q in (p - 1, p, p + 1) if 0 <= q < len(F))})      # with the frames around it: half a pupil must not lend to a whole one
+        return i
+
+    i, every = walk(a.every), a.every
+    while every > 2 and len(i) > 1.5 * len(F) / a.every:       # long steps leave more places nobody can help, and those cost more frames than were saved
+        every = every // 2
+        i = min(i, walk(every), key=len)
     return {F[p]: int(np.clip(np.ceil(target * need(p)), 2, target)) for p in i}
 
 
@@ -1167,13 +1219,17 @@ def gather(a, clock, film, E, C, out):
     clock("read scene", film.more)
     clock("BVH", E.still, *film.still)
     clock("BVH", E.moving, *(film.spread if film.table else film.gather(None, None)))
-    lit, target = sorted(film.lit), a.samples or a.full_samples
-    count = dict.fromkeys(F, target) if lit else clock("motion", lambda: drawn_frames(F, restless(film, E) if film.table else None, a, target))
-    drawn, reach = sorted(count), 0 if lit else a.reach
+    lamps = walking(film)
+    lit, target = [] if lamps else sorted(film.lit), a.samples or a.full_samples
+    count = {} if lit else clock("motion", lambda: drawn_frames(F, restless(film, E, lamps=lamps, pose=a.pose or .05) if film.table or C.lens else None, a, target))
+    alone = bool(lit) or len(count) > .67 * len(F)              # then lending saves too little for what it costs in quality: every frame as the file asks for it
+    if alone:
+        count = dict.fromkeys(F, a.full_samples)
+    drawn, reach = sorted(count), 0 if alone else a.reach
     places = max(sum(f - reach <= g <= f + reach for g in drawn) for f in F) + 1
     V = E.allot(places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
     clean = clock("share: start denoiser", share.Denoiser, E.d.is_cuda)
-    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering, these change: {lit}" if lit else ""), flush=True)
+    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering{', these change: ' + str(lit) if lit else ', too much moves'}" if alone else ""), flush=True)
     held, raw, t_frames, each, helped, todo = {}, {}, [], [], [], list(drawn)
     for f in F:
         t = time.perf_counter()
@@ -1189,14 +1245,19 @@ def gather(a, clock, film, E, C, out):
             if film.table:
                 clock("refit", E.pose, film.poses[g][0])
             clock("store view", E.record, V, k, film.cams[g], light)
+            raw[k].append(clock("gather", E.mixed, V, k)[1])
         if film.table:
             clock("refit", E.pose, film.poses[f][0])
-        E.record(V, places, film.cams[f])
-        p, q = max(g for g in drawn if g <= f), min(g for g in drawn if g >= f)
-        expect = [(held[f], 1.)] if p == q else [(held[p], q - f), (held[q], f - p)]
-        x, many = clock("gather", E.gathered, V, places, {k: count[g] for g, k in sorted(held.items()) if abs(g - f) <= reach}, raw, a.pose, a.trust, expect)
-        helped.append(round(many, 2))
-        E.show(clock("denoise", clean, *x))
+        if alone:
+            helped.append(count[f])
+            E.show(light)
+        else:
+            E.record(V, places, film.cams[f])
+            p, q = max(g for g in drawn if g <= f), min(g for g in drawn if g >= f)
+            expect = [(held[f], 1.)] if p == q else [(held[p], q - f), (held[q], f - p)]
+            x, many = clock("gather", E.gathered, V, places, {k: count[g] for g, k in sorted(held.items()) if abs(g - f) <= reach}, raw, a.pose, a.trust, expect, {k: lamps[f] - lamps[g] for g, k in held.items()} if lamps else {})
+            helped.append(round(many, 2))
+            E.show(clock("denoise", clean, *x))
         E.doubt = 0
         if a.exr:
             E.depths(V, film.cams[f])
@@ -1394,6 +1455,7 @@ def main(argv=None, seek=None):
     p.add_argument("--every", type=int, default=4, help="gather: at least one frame in so many is rendered. --samples is then what a frame has in the end, most of it lent by others")
     p.add_argument("--reach", type=int, default=8, help="gather: how many frames before and after a frame lend it their samples")
     p.add_argument("--pose", type=float, default=.05, help="gather: radians by which a surface may have turned until its samples count half; 0: no limit")
+    p.add_argument("--blink", type=float, default=.3, help="gather: a frame is rendered when some small part of it has turned by more than this, in radians, since every frame that lends; 0: off")
     p.add_argument("--trust", type=float, default=.5, help="gather: difference of the light above which samples count less than half; 0: no limit")
     p.add_argument("--turn", type=float, default=10., help="auto: price of V2, in samples per frame, above which plain Cycles wins")
     p.add_argument("--worth", type=float, default=1., help="partial views: how much error a box has to take away for its price; lower is better and slower")
