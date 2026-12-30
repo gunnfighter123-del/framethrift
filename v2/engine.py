@@ -267,6 +267,9 @@ def near(V: Views, k: wp.int32, h: Hit) -> wp.vec4:
                 continue
             if V.obj[k, a, b] != h.obj or V.ok[k, a, b] == wp.uint8(0) or V.fresh[k, a, b] <= 0.0 or wp.abs(V.z[k, a, b] - s[2]) > 0.05 * s[2]:
                 continue
+            q = c.eye + direction(c, (float(b) + 0.5) / float(W) * 2.0 - 1.0, 1.0 - (float(a) + 0.5) / float(H) * 2.0) * V.z[k, a, b]
+            if wp.length(q - p) > 12.0 * s[2] * 2.0 * wp.length(c.right) / float(W):       # not the lips for the inside of a mouth
+                continue
             w = 1.0 / (1.0 + float(i * i + j * j) * float(i * i + j * j))
             g = V.rgb[k, a, b]
             total += wp.vec4(g[0], g[1], g[2], 1.0) * w
