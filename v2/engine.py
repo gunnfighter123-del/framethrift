@@ -663,7 +663,7 @@ def k_expect(V: Views, i: wp.int32, k: wp.int32, w: wp.float32, tri: wp.array(dt
 
 
 @wp.kernel
-def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.float32, pose: wp.float32, trust: wp.float32, ref: wp.array(dtype=wp.vec2, ndim=2), tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
+def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.float32, pose: wp.float32, trust: wp.float32, own: wp.int32, ref: wp.array(dtype=wp.vec2, ndim=2), tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
              raw: wp.array(dtype=wp.vec3h, ndim=2), albedo: wp.array(dtype=wp.vec3h, ndim=2), normal: wp.array(dtype=wp.vec3h, ndim=2),
              other: wp.array(dtype=wp.vec2i, ndim=2), mix: wp.array(dtype=wp.vec2, ndim=2), mix2: wp.array(dtype=wp.vec2, ndim=2),
              rgb: wp.array(dtype=wp.vec4, ndim=2), alb: wp.array(dtype=wp.vec4, ndim=2), nor: wp.array(dtype=wp.vec4, ndim=2),
@@ -715,6 +715,9 @@ def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.flo
                 b2 = lum(V.rgb[k, yi, xi])
                 d = 2.0 * wp.abs(a2 - b2) / (a2 + b2) / trust
                 l = 1.0 / (1.0 + d * d * d * d)
+            if own == 1:                                       # the frame has samples itself, so its light is known: who fails that test may show another surface
+                w = w * l
+                l = 1.0
             rgb[y, x] += wp.vec4(g[0], g[1], g[2], 1.0) * (w * l)
             alb[y, x] += wp.vec4(h[0], h[1], h[2], 1.0) * w
             nor[y, x] += wp.vec4(n[0], n[1], n[2], 1.0) * w
@@ -1459,7 +1462,7 @@ class Engine:
             if self.S.has_move:
                 far = wp.clone(V.moving[i][::97]).numpy() - wp.clone(V.moving[k][::97]).numpy()
                 far = min(float(np.median(np.linalg.norm(far - x, axis=1))) for x in (0., lamps.get(k, 0.))) / (self.size * 33)
-            wp.launch(k_gather, (H, W), [V, i, k, float(many), far, pose, trust, ref, tri, uv, nrm, away, *raw[k][:3], other, mix, raw[k][3], *sums], device=self.d)
+            wp.launch(k_gather, (H, W), [V, i, k, float(many), far, pose, trust, int(len(expect) == 1), ref, tri, uv, nrm, away, *raw[k][:3], other, mix, raw[k][3], *sums], device=self.d)
         out = [z(wp.vec3) for _ in range(3)]
         for q in range(3):
             wp.launch(k_gathered, (H, W), [sums[q], sums[q + 3], out[q]], device=self.d)
