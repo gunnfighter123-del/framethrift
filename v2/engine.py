@@ -428,6 +428,50 @@ def k_clean(obj: wp.array(dtype=wp.int32, ndim=2), z: wp.array(dtype=wp.float32,
     ok[y, x] = wp.uint8(r)
 
 
+@wp.func
+def strand_point(p: wp.array(dtype=wp.vec3), a: wp.int32, n: wp.int32, t: wp.float32, m: wp.mat44) -> wp.vec3:
+    """The place t (0 to 1) on a strand of n points, on the smooth curve through them."""
+    at = t * float(n - 1)
+    i = wp.min(int(at), wp.max(n - 2, 0))
+    u = at - float(i)
+    q0 = p[a + wp.clamp(i - 1, 0, n - 1)]
+    q1 = p[a + wp.clamp(i, 0, n - 1)]
+    q2 = p[a + wp.clamp(i + 1, 0, n - 1)]
+    q3 = p[a + wp.clamp(i + 2, 0, n - 1)]
+    x = (q1 * 2.0 + (q2 - q0) * u + (q0 * 2.0 - q1 * 5.0 + q2 * 4.0 - q3) * (u * u) + (q1 * 3.0 - q0 - q2 * 3.0 + q3) * (u * u * u)) * 0.5
+    return wp.transform_point(m, x)
+
+
+@wp.kernel
+def k_ribbon(p: wp.array(dtype=wp.vec3), w: wp.array(dtype=wp.float32), first: wp.array(dtype=wp.int32), step: wp.int32, t: wp.array(dtype=wp.float32), m: wp.mat44, wide: wp.float32, eye: wp.vec3, side: wp.array(dtype=wp.vec3, ndim=3)):
+    """The two edges of a ribbon along a strand, facing the camera."""
+    c, j = wp.tid()
+    a = first[c * step]
+    n = first[c * step + 1] - a
+    x = strand_point(p, a, n, t[j], m)
+    along = strand_point(p, a, n, t[wp.min(j + 1, t.shape[0] - 1)], m) - strand_point(p, a, n, t[wp.max(j - 1, 0)], m)
+    at = t[j] * float(n - 1)
+    i = wp.min(int(at), wp.max(n - 2, 0))
+    u = at - float(i)
+    r = (w[a + i] * (1.0 - u) + w[a + wp.min(i + 1, n - 1)] * u) * wide
+    s = wp.cross(along, x - eye)
+    s = s * (r / wp.max(wp.length(s), 1e-12))
+    side[c, j, 0] = x - s
+    side[c, j, 1] = x + s
+
+
+def ribbon(p, w, first, step, t, m, wide, eye):
+    """p, w: points and radii of all strands; first: where each strand begins, one more at the end. Every step-th strand, (n, 3, 3)."""
+    d, up = wp.get_device(), lambda x, q: wp.array(np.ascontiguousarray(x), dtype=q)
+    side = wp.empty((-(-(len(first) - 1) // step), len(t), 2), dtype=wp.vec3, device=d)
+    wp.launch(k_ribbon, side.shape[:2], [up(p, wp.vec3), up(w, wp.float32), up(first, wp.int32), step, up(np.float32(t), wp.float32), wp.mat44(*np.float32(m).ravel()), float(wide), wp.vec3(*map(float, eye)), side], device=d)
+    e = side.numpy()
+    out = np.empty((e.shape[0], e.shape[1] - 1, 6, 3), np.float32)
+    for k, (j, q) in enumerate(((0, 0), (0, 1), (1, 1), (0, 0), (1, 1), (1, 0))):
+        out[:, :, k] = e[:, j:e.shape[1] - 1 + j, q]
+    return out.reshape(-1, 3, 3)
+
+
 @wp.kernel
 def k_spot(s: Scene, V: Views, i: wp.int32, W: wp.int32, H: wp.int32, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2)):
     """What a pixel of a view looks at: twice the triangle, plus one if it moves."""

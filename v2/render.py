@@ -113,11 +113,12 @@ def ribbons(ob, m, eye, most=30000, points=24, short=.01):
     d.position_data.foreach_get("vector", p)
     if "radius" in d.attributes:
         d.attributes["radius"].data.foreach_get("value", w)
-    p = p.reshape(-1, 3) @ m[:3, :3].T + m[:3, 3]
-    w *= abs(np.linalg.det(m[:3, :3])) ** (1 / 3)
+    p, own = p.reshape(-1, 3), m
+    place = lambda q: q @ own[:3, :3].T + own[:3, 3]
     a, size = first[:-1], np.diff(first)
     few = slice(None, None, max(1, len(a) // 500))
-    if np.median(np.linalg.norm(p[(a + size - 1)[few]] - p[a[few]], axis=1) / np.linalg.norm(p[a[few]] - eye, axis=1)) < short:
+    root = place(p[a[few]])
+    if np.median(np.linalg.norm(place(p[(a + size - 1)[few]]) - root, axis=1) / np.linalg.norm(root - eye, axis=1)) < short:
         return None
     step = -(-len(a) // most)
     a, size = a[::step], size[::step]
@@ -125,25 +126,14 @@ def ribbons(ob, m, eye, most=30000, points=24, short=.01):
     m = int(size.max())
     if m > 2:
         t = np.linspace(0, 1, m)
-        x = p[a[few][:, None] + np.rint(t[None] * (size[few][:, None] - 1)).astype(np.int32)]
+        x = place(p[a[few][:, None] + np.rint(t[None] * (size[few][:, None] - 1)).astype(np.int32)])
         bend = np.sqrt(np.linalg.norm(x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2], axis=2).mean(0) + 1e-9)
         bend = np.concatenate([[bend[0]], (bend[1:] + bend[:-1]) / 2, [bend[-1]]])
         far = np.concatenate([[0], np.cumsum(bend / bend.sum() + .2 / (m - 1))])
         t = np.interp(np.linspace(0, far[-1], points), far, t)
     else:
         t = np.array([0., 1.])
-    at = t[None] * (size[:, None] - 1)
-    i = np.minimum(at.astype(np.int32), np.maximum(size[:, None] - 2, 0))
-    u = (at - i).astype(np.float32)[..., None]
-    q = [p[a[:, None] + np.clip(i + k, 0, size[:, None] - 1)] for k in (-1, 0, 1, 2)]
-    w = (w[a[:, None] + i] * (1 - u[..., 0]) + w[a[:, None] + np.minimum(i + 1, size[:, None] - 1)] * u[..., 0]) * step
-    p = .5 * (2 * q[1] + (q[2] - q[0]) * u + (2 * q[0] - 5 * q[1] + 4 * q[2] - q[3]) * u ** 2 + (3 * q[1] - q[0] - 3 * q[2] + q[3]) * u ** 3)
-    along = np.empty_like(p)
-    along[:, 1:-1], along[:, 0], along[:, -1] = p[:, 2:] - p[:, :-2], p[:, 1] - p[:, 0], p[:, -1] - p[:, -2]
-    across = np.cross(along, p - eye)
-    across *= (w / np.maximum(np.linalg.norm(across, axis=2), 1e-12))[..., None]
-    l, q = p - across, p + across
-    return np.stack([l[:, :-1], q[:, :-1], q[:, 1:], l[:, :-1], q[:, 1:], l[:, 1:]], 2).reshape(-1, 3, 3).astype(np.float32)
+    return engine.ribbon(p, w, first, step, t, own, abs(np.linalg.det(own[:3, :3])) ** (1 / 3) * step, eye)
 
 
 class Bound:
