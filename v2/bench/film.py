@@ -29,8 +29,9 @@ def ferry():
 
 
 def setup():
+    global REF
     if os.path.exists(f"{has}/cal.py"):
-        return ferry()
+        REF = int(os.environ.get("FILM_REF", 256)); return ferry()   # hair: 512 would not fit into the 15 minutes a job may take
     os.chdir(has); sys.path.insert(0, has); import mekan; sys.path.insert(0, mekan.KUT); import tarif as TR, tanim as T, motor
     mekan.kaydet(); t = TR.oku(f"{has}/tarif/{scene}.json", f"{has}/plan.json", scene); motor.hazirla(T.MEKAN[t.mekan["ad"]]["sis"], t.fps, False)
     s = motor.Sahne(t); s.ayarla(width, SAMPLES, False); S = s.kit.S; C = S.cycles

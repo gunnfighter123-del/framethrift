@@ -163,7 +163,7 @@ Fog is added after rendering, so there is no volume. V2 could not do this scene 
 | Flicker, V2 / Cycles | 1.18 / 2.15 | 1.14 / 2.22 |
 
 So V2 is level on clip 9 and .8 dB behind on clip 4, and flickers about half as much. This is no speed result: on a CPU the ray part is slow and the price is an estimate.
-On the card this film takes 8.75 s a frame as it is (framethrift 1.3.1: 11.8 s, it found nothing to keep). `bench/tour9.json` measures V2 there.
+On the card this film takes 8.75 s a frame as it is (framethrift 1.3.1: 11.8 s, it found nothing to keep). `bench/tour10.json` measures V2 there.
 Meshes that a script bends and modifiers subdivide are read in every third frame. In between, the fine mesh follows the one underneath,
 and what is left over is mixed from the two frames read; every shot checks this on itself and falls back to reading (expected error here at most .08 pixels
 at 480x270, a quarter of what was measured over twice the distance). Reading 49 frames of clip 9: 91 s before the hair box, search tree and formula were made faster, 69 s after; about
@@ -188,6 +188,6 @@ views and that they agree about is missed.
 ## Next
 
 0. Check the choice between V2 and plain Cycles on shots it has not seen, timed on the card.
-1. `v2/bench/tour8.json` (shots V2 has not seen) and `tour9.json` (the ferry) on the card.
+1. `v2/bench/tour8.json` (shots V2 has not seen) and `tour10.json` (the ferry) on the card.
 2. The nine hospital shots again with wider views and shared lens rays: their lamps are blurred as well.
 3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.
