@@ -699,6 +699,8 @@ def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.flo
     turn = m[3]
     if obj >= 0 and tri[y, x] % 2 == 1:
         turn += still
+    if obj >= 0:                                               # a highlight wanders when the eye moves, as it does when the surface turns
+        turn += wp.acos(wp.clamp(wp.dot(wp.normalize(p - c.eye), wp.normalize(away[y, x] - V.cam[i].eye)), -1.0, 1.0))
     s = screen(c, p)
     if s[2] <= 0.0:
         return
@@ -718,7 +720,7 @@ def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.flo
             u = other[y, x]
             e = carried(V, k, V.obj[i, u[0], u[1]], tri[u[0], u[1]], uv[u[0], u[1]], nrm[u[0], u[1]], away[u[0], u[1]])
             t = pixel(c, wp.vec3(e[0], e[1], e[2]), W, H) - pixel(c, p, W, H) - wp.vec2(float(u[1] - x), float(u[0] - y))
-            j2 = wp.length(t) / (0.05 * mix[y, x][1] + 0.25)
+            j2 = wp.length(t) / (0.15 * mix[y, x][1] + 0.5)
             w = wp.max(w / (1.0 + j2 * j2), many * 0.001)
         if mix2[yi, xi][0] > mix[y, x][0] + 0.25:              # something in front reaches into that pixel, but not into this one
             clean = 0

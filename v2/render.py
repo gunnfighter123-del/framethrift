@@ -264,7 +264,7 @@ class Film:
             del first.table[k]
         self.corners, self.follow, self.known, self.extra, self.hair, self.bare = {}, set(), -1, set(), set(), set()
         self.expo, self.cams, self.there, self.shut, self.state, self.note, self.steady = {}, {}, {}, {}, {}, note, set()
-        self.blur = S.render.use_motion_blur
+        self.blur, self.dof = S.render.use_motion_blur, S.camera.data.dof.use_dof       # as the file has it: Cycles() switches the lens off for the views, and frames are still read after that
         self.look_at(frames if len(frames) < 24 else sorted({*frames[::3], frames[-1]}))
 
     def more(self):
@@ -590,7 +590,7 @@ class Film:
         if d.focus_object:
             focus = abs((cam.matrix_world.normalized().inverted() @ d.focus_object.evaluated_get(dg).matrix_world.translation).z)
         return dict(eye=M[:3, 3], right=M[:3, 0] / P[0, 0], up=M[:3, 1] / P[1, 1], forward=-M[:3, 2], shift=(P[0, 2], P[1, 2]),
-                    lens=cam.data.lens * 1e-3 / (2 * d.aperture_fstop) if d.use_dof else 0., focus=max(focus, 1e-3))
+                    lens=cam.data.lens * 1e-3 / (2 * d.aperture_fstop) if self.dof else 0., focus=max(focus, 1e-3))
 
 
 def choose(E, film, a):
@@ -1123,6 +1123,8 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
     thin = thin or max(1, E.W // 240)
     F, W, H, moves = film.all, E.W // thin, E.H // thin, bool(film.table)
     V, seen = E.allot(1, 0, size=(W, H)), []
+    eyes = np.array([film.cams[f]["eye"] for f in F], float)
+    walks = np.ptp(eyes, axis=0).max() > 1e-4 * E.size * 33
     for f in F:
         if moves:
             E.pose(film.poses[f][0])
@@ -1130,7 +1132,7 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
         other, mix = (q.numpy() for q in E.mixed(V, 0))
         x = np.where(t[..., None] < 0, film.cams[f]["eye"] + x * 1e6, x)
         mixed = mix[..., 0] > 0
-        at = np.nonzero(mixed | (t % 2 == 1))
+        at = np.nonzero(mixed | (t % 2 == 1) | (walks & (t >= 0)))
         o = other[at]
         o = np.where(mixed[at][:, None], o, np.stack(at, 1))
         o = o[:, 0], o[:, 1]
@@ -1157,7 +1159,7 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
             g = np.nonzero(t % 2 == 1)[0]
             i = np.searchsorted(use, t[g] // 2) if len(use) else g
             two.append((x, g, i, at[p][1][i] if len(g) else None, pixel(F[p], x)))
-        return len(seen[p][0]), rest, go, k, at[p][0][k] if len(go) else None, m, two, .05 * blur[m] + .25
+        return len(seen[p][0]), seen[p][1] if walks else None, seen[p][0] >= 0, rest, go, k, at[p][0][k] if len(go) else None, m, two, .15 * blur[m] + .5
     known, moved = {}, {}
 
     def shift(p, q):                                           # as in gathered(); the same both ways
@@ -1169,10 +1171,16 @@ def restless(film, E, thin=None, lamps=None, pose=.05):
     def turns(p, q):
         if p not in known:
             known[p] = ready(p)
-        n, rest, go, k, normal, m, two, wide = known[p]
+        n, x, there, rest, go, k, normal, m, two, wide = known[p]
         out = np.zeros(n)
         if len(use):
             out[go] = np.arccos(np.clip(np.abs((normal * at[q][0][k]).sum(1)), 0, 1)) + shift(p, q)
+        if x is not None and p != q:
+            y = x.copy()
+            if len(go):
+                y[go] += at[q][1][k] - at[p][1][k]
+            u, v = x - eyes[p], y - eyes[q]
+            out += there * np.arccos(np.clip((u * v).sum(1) / np.maximum(np.linalg.norm(u, axis=1) * np.linalg.norm(v, axis=1), 1e-20), -1, 1))
         if len(m) and p != q:
             step = []
             for x, g, i, was, here in two:
@@ -1248,14 +1256,16 @@ def gather(a, clock, film, E, C, out):
     lamps = walking(film)
     lit, target = [] if lamps else sorted(film.lit), a.samples or a.full_samples
     count = {} if lit else clock("motion", lambda: drawn_frames(F, restless(film, E, lamps=lamps, pose=a.pose or .05) if film.table or C.lens else None, a, target))
-    alone = bool(lit) or len(count) > .67 * len(F)              # then lending saves too little for what it costs in quality: every frame as the file asks for it
+    alone = bool(lit)
     if alone:
         count = dict.fromkeys(F, a.full_samples)
+    elif len(count) > .67 * len(F):                            # too much moves to leave frames out. Lending still helps: half the samples the file asks for
+        count = {f: max(count.get(f, 0), -(-a.full_samples // int(os.environ.get("FT2_DIV", "2")))) for f in F}
     drawn, reach = sorted(count), 0 if alone else a.reach
     places = max(sum(f - reach <= g <= f + reach for g in drawn) for f in F) + 1
     V = E.allot(places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
     clean = clock("share: start denoiser", share.Denoiser, E.d.is_cuda)
-    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering{', these change: ' + str(lit) if lit else ', too much moves'}" if alone else ""), flush=True)
+    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering, these change: {lit}" if alone else ""), flush=True)
     held, raw, t_frames, each, helped, todo = {}, {}, [], [], [], list(drawn)
     for f in F:
         t = time.perf_counter()

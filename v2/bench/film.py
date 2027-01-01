@@ -102,10 +102,14 @@ if mode == "compare":
         print("COMPARE", scene, d, res[d], flush=True)
     json.dump(res, open(f"{W}/compare.json", "w"), indent=1); sys.exit()
 
-S, seek = setup()
+S, seek = setup(); fast = os.environ.get("FILM_FAST")     # a folder with hizli_kare.py and dogrudan.py: poses the ferry scenes, and tells V2 where things are, without Blender
+if fast:
+    sys.path.insert(0, fast); import hizli_kare; G = seek.__globals__; seek = hizli_kare.kur(G)
 if mode in ("v2", "auto", "v2q", "cyc", "v2half", "v2share", "gather2", "gather4", "gather4x", "gather8x"):
     sys.path[:0] = [REPO, REPO + "/v2"]; import render
     render.T0 = time.time()
+    if fast:
+        import dogrudan; dogrudan.kur(render, G)
     render.main(["--out", name, "--report", name + ".json", "--start", str(a), "--end", str(b), "--method", dict(auto="auto", cyc="cycles", gather2="gather", gather4="gather", gather4x="gather", gather8x="gather").get(mode, "v2")]
                 + (["--samples", "24", "--first", "8", "--most", "16", "--limit", ".004"] if mode == "v2q" else ["--samples", str(max(4, OWN[0] // 2))] + ["--share"] * (mode == "v2share") if mode in ("v2half", "v2share") else ["--samples", str(OWN[0] * (3 if mode[-1] == "x" else 1)), "--every", mode[6]] + ["--reach", "24"] * (mode[6] == "8") if mode[:6] == "gather" else []) + os.environ.get("FILM_MORE", "").split(), seek)
     sys.exit()
