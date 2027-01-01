@@ -633,9 +633,13 @@ def k_mix(V: Views, i: wp.int32, coc: wp.float32, least: wp.float32, reach: wp.f
         z = FAR
     focus = V.cam[i].focus
     best = float(0.0)
-    for k in range(taps):
-        d = wp.sqrt((float(k) + 0.5) / float(taps)) * reach
-        a = float(k) * 2.399963
+    start = least * 0.67
+    rings = 1 + int(wp.ceil(wp.log(wp.max(reach / start, 1.0)) / 0.2))
+    for k in range(rings * taps):                              # rings, each a fifth wider: the distance to the other surface is right to a tenth, near and far
+        if k % taps == 0 and best > 0.0 and best >= 1.0 - start * wp.exp(0.2 * float(k / taps)) / reach:
+            break                                              # farther out there is nothing that could be more of it
+        d = wp.min(start * wp.exp(0.2 * float(k / taps)), reach)
+        a = (float(k) + 0.5 * float(k / taps)) * 6.283185 / float(taps)
         b1 = x + int(wp.round(wp.cos(a) * d))
         a1 = y + int(wp.round(wp.sin(a) * d))
         if a1 < 0 or b1 < 0 or a1 >= H or b1 >= W:
@@ -1434,7 +1438,7 @@ class Engine:
         P = self.picture(self.cam(cam))
         wp.launch(k_wide, P.obj.shape, [self.S, self.cam(cam), V, self.near([0.], 0.), self.W, self.H, P, self.tiles], device=self.d)
 
-    def mixed(self, V, i, taps=48):
+    def mixed(self, V, i, taps=16):
         """See k_mix. For recorded picture i of any size."""
         H, W = V.obj.shape[1:]
         other, mix = wp.zeros((H, W), dtype=wp.vec2i, device=self.d), wp.zeros((H, W), dtype=wp.vec2, device=self.d)
