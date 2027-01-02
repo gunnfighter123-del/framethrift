@@ -38,9 +38,17 @@ BILINEN = [], ['SUBSURF'], ['MASK', 'SUBSURF'], ['SOLIDIFY', 'SUBSURF'], ['SOLID
 class Et:
     """Bükülen bir ağ: iskelet -> kafes -> (seçilen noktalar | iki yüz) -> alt bölme -> üçgen köşeleri"""
     def __init__(s, bpy, ob, giris, ix):
-        s.ob, s.M, s.ix = ob, giris, i32(ix); ob = bpy.data.objects[ob]; mod = [m for m in ob.modifiers if m.show_viewport]; tip = [m.type for m in mod]; s.secim = s.kat = s.alt = None
+        s.ob, s.M, s.ix = ob, giris, i32(ix); ob = bpy.data.objects[ob]; mod = [m for m in ob.modifiers if m.show_viewport]; tip = [m.type for m in mod]; s.secim = s.kat = s.alt = None; s.hazir = False
         if tip not in BILINEN: raise ValueError(f'{ob.name}: {tip}')
         if not tip: return
+        me0 = ob.data; s.ps, s.pv = np.empty(len(me0.polygons), np.int32), np.empty(len(me0.loops), np.int32); me0.polygons.foreach_get('loop_start', s.ps); me0.loops.foreach_get('vertex_index', s.pv); s.ps = i32(np.append(s.ps, len(me0.loops)))
+        ayar = [(m.type, [(q.identifier, str(getattr(m, q.identifier))) for q in m.bl_rna.properties if q.type in ('FLOAT', 'INT', 'BOOLEAN', 'ENUM', 'STRING') and q.identifier not in ('name', 'execution_time', 'persistent_uid', 'is_active', 'show_expanded')]) for m in mod]
+        s.yol = os.path.join(KASA, 'usta-' + hashlib.sha1(b''.join([s.ps.tobytes(), s.pv.tobytes(), str((ob.name, len(me0.vertices), ayar, len(s.ix))).encode()])).hexdigest()[:20] + '.npy')
+        if os.path.exists(s.yol):                              # bir kez öğrenilmiş: Blender'a hiç sorulmaz. Eskimişse sınama yakalar, more() dosyayı silip yeniden öğrenir
+            try:
+                with open(s.yol, 'rb') as h: q = [np.load(h) for _x in range(5)]
+                s.secim, s.kat, s.alt = q[0] if len(q[0]) else None, q[1] if len(q[1]) else None, tuple(q[2:]) if len(q[2]) else None; s.hazir = True; return
+            except (ValueError, EOFError, OSError): pass
         dg = bpy.context.evaluated_depsgraph_get; al = lambda e: (lambda b: (e.vertices.foreach_get('co', b), b.reshape(-1, 3))[1])(np.empty(len(e.vertices) * 3, np.float32)); son = mod[-1] if tip[-1] == 'SUBSURF' else None
         if son: son.show_viewport = False
         ev = ob.evaluated_get(dg()); P = al(ev.data).copy(); me = bpy.data.meshes.new_from_object(ev, depsgraph=dg()) if son else None
@@ -52,9 +60,12 @@ class Et:
                 while (co[i] != p).any(): i += 1
                 s.secim[j] = i; i += 1
         if tip[0] == 'SOLIDIFY':
-            me0 = ob.data; s.ps = np.empty(len(me0.polygons), np.int32); me0.polygons.foreach_get('loop_start', s.ps); s.ps = i32(np.append(s.ps, len(me0.loops))); s.pv = np.empty(len(me0.loops), np.int32); me0.loops.foreach_get('vertex_index', s.pv); assert len(P) == 2 * n, 'kalinlik nokta sayisi'
+            assert len(P) == 2 * n, 'kalinlik nokta sayisi'
             N = s.nor(co); s.kat = f32(((P - np.concatenate([co, co])) * np.concatenate([N, N])).sum(1)[:, None])
         if son: s.alt = altbolme(bpy, me, son); bpy.data.meshes.remove(me)
+        os.makedirs(KASA, exist_ok=True); y = f'{s.yol}.{os.getpid()}'
+        with open(y, 'wb') as h: [np.save(h, np.zeros(0) if q is None else q) for q in (s.secim, s.kat, *(s.alt or (None,) * 3))]
+        os.replace(y, s.yol)
     def nor(s, co): N = np.empty_like(co); L.normal(_(co), q64(len(co)), _(s.ps), _(s.pv), q64(len(s.ps) - 1), _(N)); return N
     def noktalar(s, f):
         co = s.M(f)
@@ -77,6 +88,18 @@ class Sorulan:
         s.kare[f] = t
     def yaz(s, f, m, eye, O): O[:] = s.kare[f]
 def bpy_(): import bpy; return bpy
+
+def icinde(box, c, more=0.):
+    """Film.inside ile aynı hesap, numpy çağrıları olmadan (bir çekimde on binlerce kez soruluyor)"""
+    k = c.get('_duz')
+    if k is None: l = lambda v: [float(x) for x in v]; k = c['_duz'] = l(c['eye']), l(c['forward']), [(l(c[a]), float(np.linalg.norm(c[a])), float(c['shift'][i])) for i, a in enumerate(('right', 'up'))], float(c['lens']), float(c['focus'])
+    e, w, yon, lens, focus = k; a, b = box.tolist(); q = [(x - e[0], y - e[1], z - e[2]) for z in (a[2], b[2]) for y in (a[1], b[1]) for x in (a[0], b[0])]
+    z = [x * w[0] + y * w[1] + t * w[2] for x, y, t in q]; en = min(z)
+    if en <= 1e-4: return max(z) > 1e-4
+    for v, n, kay in yon:
+        x = [(p[0] * v[0] + p[1] * v[1] + p[2] * v[2]) / (n * n * t) - kay for p, t in zip(q, z)]; rim = 1.05 + more + lens * abs(1 / en - 1 / focus) / n + lens / en / n
+        if min(x) > rim or max(x) < -rim: return False
+    return True
 
 class Sac:
     """Teller: ribbons() ile aynı seçim ve aynı sayılar, yalnız gereken teller bükülür"""
@@ -123,6 +146,17 @@ def kur(render, G, okunan=3):
                 m = f32((s.M[k] @ s.film.ters[k])[:3, :4]); a, n = s.film.first.table[k]; q = np.ascontiguousarray(s.film.kok[k]); L.ucgen(_(q), _(np.arange(n * 3, dtype=np.int32)), q64(n * 3), _(m), _(O))
     def durus(film):
         return {(i.object.name_full, i.parent.name_full if i.is_instance and i.parent else '', tuple(i.persistent_id) if i.is_instance else ()): np.array(i.matrix_world, np.float64) for i in bpy.context.evaluated_depsgraph_get().object_instances}
+    def dik(film):                                             # durus(), ama yalnız yerinden oynayabilen nesneler yeniden okunur
+        if film.sabit is None: return durus(film)
+        M = dict(film.sabit); dg = bpy.context.evaluated_depsgraph_get()
+        for k in film.oynak: M[k] = np.array(OB[k[0]].evaluated_get(dg).matrix_world, np.float64)
+        return M
+    def ayir(film, M):
+        """Kancanın oynattıkları, canlandırması ya da bağı olanlar ve onlara bağlı olanlar her karede okunur; kopya üreten varsa hepsi"""
+        oy = {str(q) for q in Z['nes']} | {o.name_full for o in S.objects if o.animation_data or o.constraints or o.parent_type not in ('OBJECT',)}; once = -1
+        while len(oy) != once: once = len(oy); oy |= {o.name_full for o in S.objects if o.parent and o.parent.name_full in oy}
+        kopya = any(o.instance_type != 'NONE' for o in S.objects) or any(k[1] and (k[1] in oy or k[0] in oy) for k in M if k in film.first.table and film.ters.get(k) is not None)
+        film.sabit = None if kopya else M; film.oynak = [k for k in M if k[0] in oy and not k[1]]
     eski_look, eski_more = Film.look_at, Film.more
     def look_at(self, frames):
         if not self.cams and self.blur is False and len(self.all) >= 24: a = self.all; frames = sorted({a[round(i)] for i in np.linspace(0, len(a) - 1, okunan)})
@@ -148,14 +182,14 @@ def kur(render, G, okunan=3):
         for k in oynar:
             if k in self.usta or k in adlar: continue
             f = next((f for f in F if self.there[f].get(k) is not None), None); q = None if f is None else self.there[f][k]; s, n = ex[k]; self.kok[k] = (self.first.tri[s:s + n] if q is None else np.array(q)).reshape(-1, 3).copy(); self.ters[k] = None if q is None or not np.ptp(self.kok[k], axis=0).any() else np.linalg.inv(MF[f][k]); self.kutu[k] = None if self.ters[k] is None else np.array(bpy.data.objects[k[0]].evaluated_get(bpy.context.evaluated_depsgraph_get()).bound_box, np.float64) @ MF[f][k][:3, :3].T + MF[f][k][:3, 3]    # None: bir noktaya toplanmış, hep orada
-        self.katilar = [k for k in oynar if k in self.kok]
+        self.katilar = [k for k in oynar if k in self.kok]; ayir(self, MF[F[-1]])
     def usta_al(self, k):
         if k not in self.usta:
             ex = self.first.table[k]; ix = next((v for q, v in self.corners.items() if q[0] == k and len(v) == ex[1] * 3), None)
             if ix is None: me = OB[k[0]].evaluated_get(bpy.context.evaluated_depsgraph_get()).data; me.calc_loop_triangles(); ix = np.empty(len(me.loop_triangles) * 3, np.int32); me.loop_triangles.foreach_get('vertices', ix); assert len(ix) == ex[1] * 3, k
             self.usta[k] = Et(bpy, k[0], self.adlar[k][0](), ix)
     def away(self, cam=None):
-        f = self.now_f; M = durus(self); eye = np.array(S.camera.matrix_world.translation, np.float32); var = {}
+        f = self.now_f; M = dik(self); eye = np.array(S.camera.matrix_world.translation, np.float32); var = {}
         for k in self.adlar:
             b = self.box(self.seyr[k](f) @ M[k][:3, :3].T + M[k][:3, 3]); p = .01 + .02 * (b[1] - b[0]).max(); g = self.inside(b, cam)
             if not g and self.inside(b + np.array([[-p], [p]]), cam):      # kenarda: gerçek kutusuna bakılır
@@ -180,10 +214,8 @@ def kur(render, G, okunan=3):
                 self.now_f = f; hafif(f)
                 for u in self.usta.values():
                     if isinstance(u, Sorulan): u.koy(f)
-            gor = set(self.visible); self.hook, self.away, self.keep = kanca, lambda cam=None: away(self, cam), lambda f, q: q
-            # önce görünenler bulunur, ustaları Blender'ın okuduğu karede öğrenilir
-            tam(F0 := min(self.cams)); bpy.context.view_layer.update()
-            eski_look(self, left); self.hook = tam; tam(F0); bpy.context.view_layer.update()
+            gor = set(self.visible); self.hook, self.away, self.keep, self.inside = kanca, lambda cam=None: away(self, cam), lambda f, q: q, icinde
+            eski_look(self, left); self.hook = tam
             for k in list(self.table):
                 if k in self.adlar: usta_al(self, k)
             t2 = time.perf_counter(); en, okundu = {}, {}
@@ -195,25 +227,36 @@ def kur(render, G, okunan=3):
             kotu = {k: v for k, v in en.items() if v > 5e-5}; sor = sorted(k[0] for k, u in self.usta.items() if isinstance(u, Sorulan) and u.kare)
             if sor: print('dogrudan: her karede sorulan kucuk aglar', sor, flush=True)
             print(f'dogrudan: {len(left)} kare Blender sorulmadan; ogrenme {t1 - t:.2f}+{t2 - t1:.2f} sn, sinama {time.perf_counter() - t2:.2f}; en buyuk fark (mikrometre)', {k: round(v * 1e6, 1) for k, v in sorted(en.items(), key=lambda q: -q[1])[:12]}, flush=True)
-            if kotu: raise ValueError(f'fark buyuk: {kotu}')
+            if kotu:
+                eskiler = [u.yol for k, u in self.usta.items() if k[0] in kotu and isinstance(u, Et) and u.hazir]
+                if eskiler:
+                    print('dogrudan: kasadaki ag eskimis, yeniden ogreniliyor', kotu, flush=True); [os.remove(y) for y in eskiler]
+                    for n in ('away', 'keep', 'inside'): self.__dict__.pop(n, None)
+                    for c in self.cams.values(): c.pop('_duz', None)
+                    for f in left: [d.pop(f, None) for d in (self.cams, self.there, self.expo)]
+                    self.hook = tam; return more(self)
+                raise ValueError(f'fark buyuk: {kotu}')
         except (ValueError, AssertionError) as e:
             import traceback; print('dogrudan: eski yol,', repr(e), traceback.format_exc().splitlines()[-4:], flush=True); self.hook = tam
-            for n in ('away', 'keep'): self.__dict__.pop(n, None)
+            for n in ('away', 'keep', 'inside'): self.__dict__.pop(n, None)
+            for c in self.cams.values(): c.pop('_duz', None)
             for f in left: [d.pop(f, None) for d in (self.cams, self.there, self.expo)]
             self.follow_formula(); eski_look(self, left); return True
         finally: self.hook = tam
-        for n in ('away', 'keep'): self.__dict__.pop(n, None)
-        yer, a, kal = {}, 0, np.empty((len(self.move_ids), 3, 3), np.float32)
-        for k, (_s, n) in self.table.items(): yer[k] = slice(a, a + n); a += n; kal[yer[k]] = self.first.tri[_s:_s + n]
+        for n in ('away', 'keep', 'inside'): self.__dict__.pop(n, None)
+        for c in self.cams.values(): c.pop('_duz', None)
+        yer, a, kal, tampon = {}, 0, {}, np.empty((len(self.move_ids), 3, 3), np.float32)
+        for k, (_s, n) in self.table.items(): yer[k] = slice(a, a + n); a += n; kal[k] = self.first.tri[_s:_s + n]; tampon[yer[k]] = kal[k]
+        for k in [k for k in self.usta if k not in self.table]: del self.usta[k]      # görünmeyenlerin öğrenilmişleri bellekte durmasın
         for f in self.cams:                                    # okunan kareler de aynı yoldan: sınandı, diskten okumaktan hızlı
             if f not in left: self.there[f] = okundu[f]
-        tampon, hal, orta = kal.copy(), dict.fromkeys(yer), {k: kal[d].mean((0, 1)) for k, d in yer.items()}
+        hal, orta = dict.fromkeys(yer), {k: q.mean((0, 1)) for k, q in kal.items()}
         def put(q):
             for k, d in yer.items():
                 y = 'yok' if k not in q.at else 'nokta' if q.at[k] is None else 'nokta2' if self.ters.get(k, 0) is None else q.M[k].tobytes() if k in self.kok else None
                 if y is not None and y == hal[k]: continue     # yerinde duruyor, tamponda zaten doğru
                 hal[k] = y
-                if y == 'yok': tampon[d] = kal[d]
+                if y == 'yok': tampon[d] = kal[k]
                 elif y == 'nokta': tampon[d] = orta[k]
                 else: q.yaz(k, tampon[d])
             return tampon
