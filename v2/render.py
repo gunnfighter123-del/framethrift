@@ -1256,16 +1256,15 @@ def gather(a, clock, film, E, C, out):
     lamps = walking(film)
     lit, target = [] if lamps else sorted(film.lit), a.samples or a.full_samples
     count = {} if lit else clock("motion", lambda: drawn_frames(F, restless(film, E, lamps=lamps, pose=a.pose or .05) if film.table or C.lens else None, a, target))
-    alone = bool(lit)
+    busy = len(count) > .67 * len(F)                           # too much moves to leave frames out. On open water lending was 3.4 dB worse than plain Cycles in the same time
+    alone = bool(lit) or busy
     if alone:
         count = dict.fromkeys(F, a.full_samples)
-    elif len(count) > .67 * len(F):                            # too much moves to leave frames out. Lending still helps: half the samples the file asks for
-        count = {f: max(count.get(f, 0), -(-a.full_samples // 2)) for f in F}
     drawn, reach = sorted(count), 0 if alone else a.reach
     places = max(sum(f - reach <= g <= f + reach for g in drawn) for f in F) + 1
     V = E.allot(places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
     clean = clock("share: start denoiser", share.Denoiser, E.d.is_cuda)
-    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering, these change: {lit}" if alone else ""), flush=True)
+    print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering, {'too much moves' if busy else f'these change: {lit}'}" if alone else ""), flush=True)
     held, raw, t_frames, each, helped, todo = {}, {}, [], [], [], list(drawn)
     for f in F:
         t = time.perf_counter()
