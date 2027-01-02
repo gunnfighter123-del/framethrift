@@ -253,29 +253,33 @@ Cycles renders some frames as the file asks for them, lens and all, with few sam
 
 A frame is also rendered where some small part of it, an eyelid, has turned away from every frame that could lend (`--blink`). Edges, and surfaces the lens blurs together, lend only while the two surfaces have not moved against each other: without this a post beside a walking camera left copies of its outline on the sea (shot 41: 30.4 dB in the worst frame, 35.5 with it).
 
-Five shots of the ferry film's third part, 480x270, 25 frames, cloud CPU, one run each, against 128 samples. "Gather" is `--samples` at three times the film's own setting, `--every 4`. Neither the times nor the samples are equal, so this shows what is possible, not a gain at equal time. That is for the card to say.
+Something blurred in front takes its blur along: beside its outline the samples are also looked for where that thing was. Without this, fingers in front of the focus got a knife edge (shot 52 on the card: 40.96 dB, 43.29 with it, same time).
 
-| Shot | Cycles dB / s | V2 dB / s | Gather dB / s | Samples Cycles renders per frame: Cycles, gather |
-|---|---|---|---|---|
-| 52 | 37.84 / 192 | 38.63 / 235 | 39.52 / 113 | 10, 6.4 |
-| 53 | 38.89 / 37 | 41.27 / 30 | 42.07 / 48 | 4, 5.2 |
-| 35 | 37.43 / 355 | 38.66 / 215 | 38.06 / 159 | 18, 7.8 |
-| 38, a turning wheel | 37.30 / 87 | 34.76 / 247 | 37.44 / 105, nothing lent | 18, 20 |
-| 41, a walking camera | 36.19 / 138 | 37.18 / 119 | 41.65 / 158, nothing lent | 2, 16 |
+Measured on an RTX 3060, 1920x1080, one run each, six frames per shot against a reference with many samples. Seconds are for the whole range, scene reading and start included for gather and V2, rendering only for Cycles. "Film" is the setting the film is made with. "Cycles" has as many samples as fit in the time of gather. Gather is `--samples` at three times the film's setting, `--every 4`. The scenes are not in this repository, and the scene was read with a faster reader that is not part of this branch (it is on `v2-bench-fast`).
 
-In 38 and 41 the method gains nothing: these are plain frames with the film's samples. When 41 did lend, with 4.7 samples per frame, it got 36.58.
-Flicker in 52, 53 and 35 is higher than with V2 (1.07, 1.21, 1.96 against .90, 1.00, 1.48) and lower than with Cycles (1.15, 1.39, 2.14).
+| Shot | Film s / dB | Gather s / dB | Cycles s / dB | V2 s / dB | Frames gather renders |
+|---|---|---|---|---|---|
+| clip 9, two people on deck | 399 / 42.44 | 189 / 41.79 | 197 / 40.58 | 129 / 40.11 | 28 of 49 |
+| 35, watch in a hand, coat | 244 / 43.55 | 134 / **43.97** | 134 / 41.60 | 64 / 41.78 | 20 of 36 |
+| 52, watch in a hand | 234 / 44.45 | 93 / 43.29 | 95 / 41.58 | 91 / 42.26 | 14 of 42 |
+| 53, a photograph on a wall | 158 / 48.86 | 77 / 45.83 | 77 / **46.43** | 34 / 44.73 | 23 of 49 |
+| 38, a turning wheel, smoke | 62 / 43.40 | 91 / 41.86 | 92 / **44.60** | 111 / 38.70 | 32 of 32 |
+| 41, a ship at sea | 152 / 39.72 | 267 / 37.85 | 270 / **41.24** | 171 / 36.15 | 49 of 49 |
 
-`--every 8 --reach 24` renders fewer frames for less quality: 53 with 2.9 samples 40.08 dB, 52 with 3.5 samples 39.14, 35 with 4.2 samples 37.42.
+So: gather for people and things in the hand, where a frame costs much before its first sample and not everything changes. It is 1.2 to 2.4 dB better than plain Cycles in the same time there. Clip 9 with six times the film's samples took 267 s for 42.42 dB, the quality of the film in two thirds of its time. V2 for short budgets on still things (53: 34 s, Cycles 39.14 dB in that time). Plain Cycles for water, smoke and turning things. Flicker, gather / Cycles in the same time: 1.08 / 1.41, 1.01 / 1.49, .70 / 1.23, .87 / .95.
+
+In 38 and 41 every frame had to be rendered. Since then nothing is lent in that case and the frames are plain ones: 43.02 and 39.53 dB, 22 and 60 s longer than the film's own render, for reading the scene and planning. That loss is why it is better not to ask for `gather` there. These rows are older than the finer colour table, which took away .1 to .3 dB of error at 43 dB from everything V2 makes.
+
+`--every 8 --reach 24` renders fewer frames for less quality (cloud CPU, 480x270): 53 with 2.9 samples 40.08 dB, 52 with 3.5 samples 39.14, 35 with 4.2 samples 37.42.
 
 ## Not handled
 
-Volumes, displacement, things that are half see-through and move over a background (their background is painted on them; steam the other way round). A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
+Volumes, displacement, smoke that drifts (gather lends across it), things that are half see-through and move over a background (their background is painted on them; steam the other way round). A plan (`--plan`) splits the shot where a material changes or an object appears. There is no audit of the finished frame: something that happens only between two
 views and that they agree about is missed.
 
 ## Next
 
 0. Check the choice between V2 and plain Cycles on shots it has not seen, timed on the card.
-1. `v2/bench/tour8.json` (shots V2 has not seen) and `tour11.json` (the ferry) on the card.
+1. `v2/bench/tour8.json` (shots V2 has not seen) on the card, and gather on the hospital shots.
 2. The nine hospital shots again with wider views and shared lens rays: their lamps are blurred as well.
 3. ColorVideoVDP (needs PyTorch), an audit, shiny surfaces that move.
