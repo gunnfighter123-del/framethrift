@@ -76,14 +76,43 @@ class Et:
     def yaz(s, f, m, eye, O): L.ucgen(_(s.noktalar(f)), _(s.ix), q64(len(s.ix)), _(f32(m[:3, :4])), _(O))
 
 class Sorulan:
-    """Pah gibi yüz sayısı değişebilen küçük ağ: yalnız bunlar her karede Blender'a sorulur, V2'nin kendi kuralıyla (tied)"""
-    def __init__(s, film, k, giris): s.F, s.k, s.M, s.kare = film, k, giris, {}
-    def koy(s, f): d = bpy_().data.objects[s.k[0]].data; d.vertices.foreach_set('co', s.M(f).ravel()); d.update()
+    """Pah gibi yüz sayısı değişebilen küçük ağ: yalnız bunlar her karede Blender'a sorulur, V2'nin kendi kuralıyla (tied).
+    Pahtan sonraki alt bölmeyi Blender ağ başına 0,3-0,7 saniyede yapıyor: o kapatılır, yerine öğrenilmiş seyrek çarpım geçer"""
+    def __init__(s, film, k, giris):
+        s.F, s.k, s.M, s.kare, s.alt, s.yavas = film, k, giris, {}, {}, 0; m = [q for q in bpy_().data.objects[k[0]].modifiers if q.show_viewport]; s.son = m[-1] if len(m) > 1 and m[-1].type == 'SUBSURF' and m[-1].levels > 0 else None
+    def koy(s, f):
+        d = bpy_().data.objects[s.k[0]].data; d.vertices.foreach_set('co', s.M(f).ravel()); d.update()
+        if s.son and s.son.show_viewport: s.son.show_viewport = False
+    def geri(s):
+        if s.son: s.son.show_viewport = True
+    def ucgenler(s, me, m):
+        me.calc_loop_triangles(); ix = np.empty(len(me.loop_triangles) * 3, np.int32); me.loop_triangles.foreach_get('vertices', ix); co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co); return s.dunya(co, ix, m)
+    def dunya(s, co, ix, m): t = np.empty((len(ix) // 3, 3, 3), np.float32); L.ucgen(_(co), _(ix), q64(len(ix)), _(np.ascontiguousarray(m[:3, :4])), _(t)); return t
+    def cabuk(s, ob, m, n):
+        """Alt bölme kapalıyken; None: bu karede bölünmüşü sorulmalı"""
+        F, k, bpy = s.F, s.k, bpy_(); me = ob.data; kat = 4 ** (s.son.levels - 1); nl = len(me.loops)
+        if nl * 2 * kat != n: return F.tied(k, ob, m, s.ucgenler(me, m))
+        pv, ps = np.empty(nl, np.int32), np.empty(len(me.polygons), np.int32); me.loops.foreach_get('vertex_index', pv); me.polygons.foreach_get('loop_start', ps); h = hashlib.sha1(pv.tobytes() + ps.tobytes()).digest()
+        if h not in s.alt:
+            if len(s.alt) >= 4: return None                     # yüz düzeni durmadan değişiyorsa öğrenmek pahalı
+            y = bpy.data.meshes.new_from_object(ob, depsgraph=bpy.context.evaluated_depsgraph_get())
+            try: s.alt[h] = altbolme(bpy, y, s.son)
+            except AssertionError: s.alt[h] = None
+            bpy.data.meshes.remove(y)
+        if s.alt[h] is None: return None
+        rs, ci, w = s.alt[h]; ix = F.corners.get((k, len(rs) - 1, nl * kat))
+        if ix is None: return None
+        co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co); O = np.empty((len(rs) - 1, 3), np.float32); L.seyrek(_(rs), _(ci), _(w), q64(len(O)), _(co), _(O)); return s.dunya(O, ix, m)
     def al(s, f, m):
-        F, k, bpy = s.F, s.k, bpy_(); n = F.first.table[k][1]; ob = bpy.data.objects[k[0]].evaluated_get(bpy.context.evaluated_depsgraph_get()); me = ob.data; co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co)
-        sekil = k, len(me.vertices), len(me.polygons); ix = F.corners.get(sekil)
-        if ix is None: me.calc_loop_triangles(); ix = np.empty(len(me.loop_triangles) * 3, np.int32); me.loop_triangles.foreach_get('vertices', ix); F.corners[sekil] = ix
-        m = f32(m); t = np.empty((len(ix) // 3, 3, 3), np.float32); L.ucgen(_(co), _(ix), q64(len(ix)), _(np.ascontiguousarray(m[:3, :4])), _(t)); g = F.tied(k, ob, m, t); t = t if g is None else g
+        F, k, bpy = s.F, s.k, bpy_(); n = F.first.table[k][1]; m = f32(m); dg = bpy.context.evaluated_depsgraph_get; ob = bpy.data.objects[k[0]].evaluated_get(dg()); t = None
+        if s.son:
+            t = s.cabuk(ob, m, n)
+            if t is None: s.yavas += 1; s.geri(); ob = bpy.data.objects[k[0]].evaluated_get(dg())
+        if t is None:
+            me = ob.data; co = np.empty(len(me.vertices) * 3, np.float32); me.vertices.foreach_get('co', co); sekil = k, len(me.vertices), len(me.polygons); ix = F.corners.get(sekil)
+            if ix is None: me.calc_loop_triangles(); ix = np.empty(len(me.loop_triangles) * 3, np.int32); me.loop_triangles.foreach_get('vertices', ix); F.corners[sekil] = ix
+            t = s.dunya(co, ix, m); g = F.tied(k, ob, m, t); t = t if g is None else g
+            if s.son: s.son.show_viewport = False
         if len(t) != n: raise ValueError(f'{k[0]}: yuz sayisi degisti')
         s.kare[f] = t
     def yaz(s, f, m, eye, O): O[:] = s.kare[f]
@@ -198,11 +227,16 @@ def kur(render, G, okunan=3):
                 elif isinstance(U, Et): g = self.inside(self.box(U.noktalar(f) @ M[k][:3, :3].T + M[k][:3, 3]), cam)
                 else: O = np.empty((U.n, 3, 3), np.float32); U.yaz(f, M[k], eye, O); g = self.inside(self.box(O[::15]), cam)
             var[k] = True if g else None
-            if g and isinstance(self.usta.get(k), Sorulan): self.usta[k].al(f, M[k])
+            if g and isinstance(self.usta.get(k), Sorulan):
+                self.usta[k].al(f, M[k])
+                if not self.inside(self.box(self.usta[k].kare[f]), cam): var[k] = None; del self.usta[k].kare[f]      # kenardaydı, gerçek kutusu dışarıda
         for k in self.katilar:
             if self.ters[k] is None: var[k] = None; continue
             var[k] = True if self.inside(self.box(self.kutu[k] @ (M[k] @ self.ters[k])[:3, :3].T + (M[k] @ self.ters[k])[:3, 3]), cam) else None
         self.visible.update(k for k in var if var[k]); return Tembel(self, f, M, eye, var)
+    def ac(self):
+        for u in getattr(self, 'usta', {}).values():
+            if isinstance(u, Sorulan): u.geri()
     def more(self):
         left = [f for f in self.all if f not in self.cams]
         if not left: return False
@@ -224,8 +258,8 @@ def kur(render, G, okunan=3):
                 for k in self.table:
                     g = q.get(k) if k in q else None
                     if g is not None and (k in self.usta or k in self.kok): v = T.get(k); e = np.linalg.norm(v - g, axis=2) if v is not None else np.array([float(np.ptp(g.reshape(-1, 3), axis=0).any() and self.inside(self.box(g), self.cams[f]))]); en[k[0]] = max(en.get(k[0], 0), float(np.percentile(e, 99.9)))
-            kotu = {k: v for k, v in en.items() if v > 5e-5}; sor = sorted(k[0] for k, u in self.usta.items() if isinstance(u, Sorulan) and u.kare)
-            if sor: print('dogrudan: her karede sorulan kucuk aglar', sor, flush=True)
+            kotu = {k: v for k, v in en.items() if v > 5e-5}; sor = {k[0]: u.yavas for k, u in self.usta.items() if isinstance(u, Sorulan) and u.kare}
+            if sor: print('dogrudan: her karede sorulan kucuk aglar (sayi: kac kez alt bolme de soruldu)', sor, flush=True)
             print(f'dogrudan: {len(left)} kare Blender sorulmadan; ogrenme {t1 - t:.2f}+{t2 - t1:.2f} sn, sinama {time.perf_counter() - t2:.2f}; en buyuk fark (mikrometre)', {k: round(v * 1e6, 1) for k, v in sorted(en.items(), key=lambda q: -q[1])[:12]}, flush=True)
             if kotu:
                 eskiler = [u.yol for k, u in self.usta.items() if k[0] in kotu and isinstance(u, Et) and u.hazir]
@@ -234,15 +268,15 @@ def kur(render, G, okunan=3):
                     for n in ('away', 'keep', 'inside'): self.__dict__.pop(n, None)
                     for c in self.cams.values(): c.pop('_duz', None)
                     for f in left: [d.pop(f, None) for d in (self.cams, self.there, self.expo)]
-                    self.hook = tam; return more(self)
+                    self.hook = tam; ac(self); return more(self)
                 raise ValueError(f'fark buyuk: {kotu}')
         except (ValueError, AssertionError) as e:
             import traceback; print('dogrudan: eski yol,', repr(e), traceback.format_exc().splitlines()[-4:], flush=True); self.hook = tam
             for n in ('away', 'keep', 'inside'): self.__dict__.pop(n, None)
             for c in self.cams.values(): c.pop('_duz', None)
             for f in left: [d.pop(f, None) for d in (self.cams, self.there, self.expo)]
-            self.follow_formula(); eski_look(self, left); return True
-        finally: self.hook = tam
+            ac(self); self.follow_formula(); eski_look(self, left); return True
+        finally: self.hook = tam; ac(self)
         for n in ('away', 'keep', 'inside'): self.__dict__.pop(n, None)
         for c in self.cams.values(): c.pop('_duz', None)
         yer, a, kal, tampon = {}, 0, {}, np.empty((len(self.move_ids), 3, 3), np.float32)
@@ -277,5 +311,5 @@ def kur(render, G, okunan=3):
             if kasa[src] is None: continue
             co, ix = kasa[src]; n = len(ix) // 3; self.table[key] = bas, n; bas += n; parca.append((co, ix, f32(np.array(inst.matrix_world)[:3, :4])))
         self.tri = np.empty((bas, 3, 3), np.float32)
-        for (co, ix, m), (b, n) in zip(parca, self.table.values()): L.ucgen(_(co), _(ix), q64(len(ix)), _(m), _(self.tri[b:b + n]))
+        for (co, ix, m), (b, n) in zip(parca, self.table.values()): self.tri[b:b + n] = (co.reshape(-1, 3) @ m[:, :3].T + m[:, 3]).astype(np.float32)[ix].reshape(-1, 3, 3)      # Film.away() ile aynı işlem: uzak sahnede son basamak bile yerinden oynamış sayılır
     ft.Geometry.__init__ = ilk
