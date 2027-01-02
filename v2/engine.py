@@ -1306,9 +1306,8 @@ def k_show(a: wp.array(dtype=wp.vec4, ndim=2), lut: wp.array(dtype=wp.vec3, ndim
         l = k >> 2
         w = wp.abs(1.0 - float(i) - (t[0] - float(r))) * wp.abs(1.0 - float(j) - (t[1] - float(g))) * wp.abs(1.0 - float(l) - (t[2] - float(b)))
         s += lut[r + i, g + j, b + l] * w
-    e = wp.rand_init(77, y * a.shape[1] + x)
-    for c in range(3):
-        out[y, x, c] = wp.uint8(wp.clamp(s[c] * 255.0 + wp.randf(e), 0.0, 255.0))
+    for c in range(3):                                         # as Blender writes its files; a dither here cost .1 to .3 dB at 43 dB
+        out[y, x, c] = wp.uint8(wp.clamp(s[c] * 255.0 + 0.5, 0.0, 255.0))
 
 
 @wp.kernel

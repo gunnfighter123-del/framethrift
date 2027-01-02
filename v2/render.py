@@ -854,7 +854,7 @@ class Cycles:
             S.cycles.samples = samples
         ft.denoise_on_gpu(S)
 
-    def table(self, n=48, lo=2. ** -10, hi=64.):
+    def table(self, n=96, lo=2. ** -10, hi=64.):
         """The view transform as a table, by sending a chart through Blender once."""
         self.expo = self.S.view_settings.exposure              # frames with another exposure are scaled to this one first
         x = 2 ** (np.linspace(0, 1, n) * (np.log2(hi + lo) - np.log2(lo)) + np.log2(lo)) - lo
@@ -1262,12 +1262,21 @@ def gather(a, clock, film, E, C, out):
         count = dict.fromkeys(F, a.full_samples)
     drawn, reach = sorted(count), 0 if alone else a.reach
     places = max(sum(f - reach <= g <= f + reach for g in drawn) for f in F) + 1
-    V = E.allot(places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
+    V = E.allot(1 if alone else places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
     clean = clock("share: start denoiser", share.Denoiser, E.d.is_cuda)
     print(f"framethrift V2: gather, {len(drawn)} of {len(F)} frames rendered, {sum(count.values()) / len(F):.1f} samples per frame of the film, gathered to about {target} ({clean.kind}): {count}" + (f"; no gathering, {'too much moves' if busy else f'these change: {lit}'}" if alone else ""), flush=True)
     held, raw, t_frames, each, helped, todo = {}, {}, [], [], [], list(drawn)
     for f in F:
         t = time.perf_counter()
+        if alone:                                              # the frame as the file asks for it, nothing else
+            todo = []
+            clock("frame_set", film.seek, f)
+            q = time.perf_counter()
+            E.show(C.plain(clock, count[f]))
+            each.append(round(time.perf_counter() - q, 3))
+            helped.append(count[f])
+            if a.exr and film.table:
+                clock("refit", E.pose, film.poses[f][0])
         while todo and todo[0] <= f + reach:
             g = todo.pop(0)
             clock("frame_set", film.seek, g)
@@ -1281,12 +1290,9 @@ def gather(a, clock, film, E, C, out):
                 clock("refit", E.pose, film.poses[g][0])
             clock("store view", E.record, V, k, film.cams[g], light)
             raw[k].append(clock("gather", E.mixed, V, k)[1])
-        if film.table:
-            clock("refit", E.pose, film.poses[f][0])
-        if alone:
-            helped.append(count[f])
-            E.show(light)
-        else:
+        if not alone:
+            if film.table:
+                clock("refit", E.pose, film.poses[f][0])
             E.record(V, places, film.cams[f])
             p, q = max(g for g in drawn if g <= f), min(g for g in drawn if g >= f)
             expect = [(held[f], 1.)] if p == q else [(held[p], q - f), (held[q], f - p)]
