@@ -658,14 +658,37 @@ def k_mix(V: Views, i: wp.int32, coc: wp.float32, least: wp.float32, reach: wp.f
             mix[y, x] = wp.vec2(m, blur)
 
 
+@wp.func
+def front(V: Views, i: wp.int32, k: wp.int32, y: wp.int32, x: wp.int32, u: wp.vec2i, mix: wp.vec2, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2)) -> wp.vec4:
+    """Beside something blurred in front its blur covers what is behind, and goes where that thing goes. Where in picture k pixel x, y is if it goes along
+    with that, how much of the pixel does (0: nothing there), and how far the thing in front has turned."""
+    o = V.obj[i, u[0], u[1]]
+    if mix[0] <= 0.0 or mix[1] < 2.0 or o < 0:
+        return wp.vec4(0.0, 0.0, 0.0, 0.0)
+    if V.obj[i, y, x] >= 0 and V.z[i, y, x] <= V.z[i, u[0], u[1]]:
+        return wp.vec4(0.0, 0.0, 0.0, 0.0)
+    e = carried(V, k, o, tri[u[0], u[1]], uv[u[0], u[1]], nrm[u[0], u[1]], away[u[0], u[1]])
+    p = wp.vec3(e[0], e[1], e[2])
+    if screen(V.cam[k], p)[2] <= 0.0:
+        return wp.vec4(0.0, 0.0, 0.0, 0.0)
+    q = pixel(V.cam[k], p, V.obj.shape[2], V.obj.shape[1]) - wp.vec2(float(u[1] - x), float(u[0] - y))
+    if q[0] < 0.0 or q[1] < 0.0 or q[0] >= float(V.obj.shape[2]) or q[1] >= float(V.obj.shape[1]):
+        return wp.vec4(0.0, 0.0, 0.0, 0.0)
+    return wp.vec4(q[0], q[1], wp.min(1.0, mix[0] * 3.0), e[3])
+
+
 @wp.kernel
 def k_expect(V: Views, i: wp.int32, k: wp.int32, w: wp.float32, tri: wp.array(dtype=wp.int32, ndim=2), uv: wp.array(dtype=wp.vec2, ndim=2), nrm: wp.array(dtype=wp.vec3, ndim=2), away: wp.array(dtype=wp.vec3, ndim=2),
-             ref: wp.array(dtype=wp.vec2, ndim=2)):
+             other: wp.array(dtype=wp.vec2i, ndim=2), mix: wp.array(dtype=wp.vec2, ndim=2), ref: wp.array(dtype=wp.vec2, ndim=2)):
     """The light a frame that was not rendered should have, from the denoised picture of a neighbour."""
     y, x = wp.tid()
     c = V.cam[k]
     H = V.obj.shape[1]
     W = V.obj.shape[2]
+    b = front(V, i, k, y, x, other[y, x], mix[y, x], tri, uv, nrm, away)
+    v = w * b[2]
+    if v > 0.0:
+        ref[y, x] += wp.vec2(lum(V.rgb[k, int(b[1]), int(b[0])]), 1.0) * v
     obj = V.obj[i, y, x]
     m = carried(V, k, obj, tri[y, x], uv[y, x], nrm[y, x], away[y, x])
     p = wp.vec3(m[0], m[1], m[2])
@@ -678,7 +701,7 @@ def k_expect(V: Views, i: wp.int32, k: wp.int32, w: wp.float32, tri: wp.array(dt
     if obj >= HAIR:
         far = far * 4.0
     if same(V, k, c, yi, xi, obj, p, far) == 1:
-        ref[y, x] += wp.vec2(lum(V.rgb[k, yi, xi]), 1.0) * w
+        ref[y, x] += wp.vec2(lum(V.rgb[k, yi, xi]), 1.0) * (w - v)
 
 
 @wp.kernel
@@ -722,6 +745,33 @@ def k_gather(V: Views, i: wp.int32, k: wp.int32, many: wp.float32, still: wp.flo
             t = pixel(c, wp.vec3(e[0], e[1], e[2]), W, H) - pixel(c, p, W, H) - wp.vec2(float(u[1] - x), float(u[0] - y))
             j2 = wp.length(t) / (0.15 * mix[y, x][1] + 0.5)
             w = wp.max(w / (1.0 + j2 * j2), many * 0.001)
+            b = front(V, i, k, y, x, u, mix[y, x], tri, uv, nrm, away)
+            if b[2] > 0.0:
+                a1 = int(b[1])
+                b1 = int(b[0])
+                v = many * b[2]
+                if pose > 0.0:
+                    v = v / (1.0 + ((b[3] + still) / pose) * ((b[3] + still) / pose))
+                j2 = wp.length(t) / (mix[y, x][1] + 0.5)       # what is behind is off by that much: it is covered, and matters less
+                v = v / (1.0 + j2 * j2)
+                j2 = (mix2[a1, b1][0] - mix[y, x][0]) * 4.0
+                v = wp.max(v / (1.0 + j2 * j2 * j2 * j2), many * b[2] * 0.001)
+                r = ref[y, x]
+                l = float(1.0)
+                if trust > 0.0 and r[1] > 0.0:
+                    a2 = r[0] / r[1]
+                    b2 = lum(V.rgb[k, a1, b1])
+                    d = 2.0 * wp.abs(a2 - b2) / (a2 + b2) / trust
+                    l = 1.0 / (1.0 + d * d * d * d)
+                g = half(raw[a1, b1])
+                h = half(albedo[a1, b1])
+                n = half(normal[a1, b1])
+                rgb[y, x] += wp.vec4(g[0], g[1], g[2], 1.0) * (v * l)
+                alb[y, x] += wp.vec4(h[0], h[1], h[2], 1.0) * (v * l)
+                nor[y, x] += wp.vec4(n[0], n[1], n[2], 1.0) * (v * l)
+                w = w * (1.0 - b[2])
+                if w <= 0.0:
+                    return
         if mix2[yi, xi][0] > mix[y, x][0] + 0.25:              # something in front reaches into that pixel, but not into this one
             clean = 0
     if fx == xi and fy == yi and clean == 1:
@@ -1484,9 +1534,9 @@ class Engine:
         tri, uv, nrm, away = z(wp.int32), z(wp.vec2), z(wp.vec3), z(wp.vec3)
         wp.launch(k_spot, (H, W), [self.S, V, i, W, H, tri, uv, nrm, away], device=self.d)
         sums, ref = [z(wp.vec4) for _ in range(6)], z(wp.vec2)
-        for k, w in expect:
-            wp.launch(k_expect, (H, W), [V, i, k, float(w), tri, uv, nrm, away, ref], device=self.d)
         other, mix = self.mixed(V, i)
+        for k, w in expect:
+            wp.launch(k_expect, (H, W), [V, i, k, float(w), tri, uv, nrm, away, other, mix, ref], device=self.d)
         for k, many in frames.items():
             far = 0.
             if self.S.has_move:

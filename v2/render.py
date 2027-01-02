@@ -1260,7 +1260,7 @@ def gather(a, clock, film, E, C, out):
     if alone:
         count = dict.fromkeys(F, a.full_samples)
     elif len(count) > .67 * len(F):                            # too much moves to leave frames out. Lending still helps: half the samples the file asks for
-        count = {f: max(count.get(f, 0), -(-a.full_samples // int(os.environ.get("FT2_DIV", "2")))) for f in F}
+        count = {f: max(count.get(f, 0), -(-a.full_samples // 2)) for f in F}
     drawn, reach = sorted(count), 0 if alone else a.reach
     places = max(sum(f - reach <= g <= f + reach for g in drawn) for f in F) + 1
     V = E.allot(places + 1, len(film.poses[F[0]][0]) * 3 if film.table else 0)
